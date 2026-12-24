@@ -1,7 +1,7 @@
 name: suj_translator
-description: SUJ-TRANSLATOR - Konverter Preset XML Alight Motion (Bezier & JJ) ke Draf CapCut.
+description: SUJ-TRANSLATOR - Konverter Preset XML Alight Motion (Bezier & JJ) & Direct Injector ke Draf CapCut.
 publish_to: 'none'
-version: 1.1.0+2
+version: 1.2.0+3
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
