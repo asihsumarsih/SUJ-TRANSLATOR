@@ -1,71 +1,30 @@
-name: Build SUJ PROJECT APK
+name: Build SUJ-TRANSLATOR APK
 
 on:
+  push:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Extract SUJ Project
-        run: |
-          mkdir -p extracted
-          ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
-
-          if [ -z "$ZIP_FILE" ]; then
-            echo "File ZIP tidak ditemukan"
-            exit 1
-          fi
-
-          unzip -o "$ZIP_FILE" -d extracted
-
-          SETTINGS=$(find extracted \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)
-
-          if [ -z "$SETTINGS" ]; then
-            echo "File settings.gradle tidak ditemukan"
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$SETTINGS")
-          cp -a "$PROJECT_DIR"/. .
-
-      - name: Fix app Gradle file
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          p = Path("app/build.gradle.kts")
-
-          if not p.exists():
-              raise SystemExit("app/build.gradle.kts tidak ditemukan")
-
-          text = p.read_text()
-          text = text.replace("\\n", "\n")
-          p.write_text(text)
-
-          print("File app/build.gradle.kts diperbaiki")
-          PY
-          
-      - name: Setup JDK
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: 'temurin'
           java-version: '17'
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-
-      - name: Build APK
-        run: |
-          gradle assembleDebug
-
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+      - run: flutter create . --platforms=android --project-name suj_translator
+      - name: Set App Label to SUJ-TRANSLATOR
+        run: sed -i 's/android:label="suj_translator"/android:label="SUJ-TRANSLATOR"/g' android/app/src/main/AndroidManifest.xml
+      - run: flutter pub get
+      - run: flutter build apk --release
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SUJ-PROJECT-APK
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+          name: SUJ-TRANSLATOR-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
