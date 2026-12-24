@@ -19,8 +19,10 @@ jobs:
           flutter-version: '3.24.0'
           channel: 'stable'
       - run: flutter create . --platforms=android --project-name suj_translator
-      - name: Set App Label to SUJ-TRANSLATOR
-        run: sed -i 's/android:label="suj_translator"/android:label="SUJ-TRANSLATOR"/g' android/app/src/main/AndroidManifest.xml
+      - name: Configure App Name & Storage Permissions
+        run: |
+          sed -i 's/android:label="suj_translator"/android:label="SUJ-TRANSLATOR"/g' android/app/src/main/AndroidManifest.xml
+          sed -i '/<application/i \    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>' android/app/src/main/AndroidManifest.xml
       - run: flutter pub get
       - run: flutter build apk --release
       - name: Upload APK
