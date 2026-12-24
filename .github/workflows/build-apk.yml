@@ -9,23 +9,60 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout Kode
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
-      - uses: subosito/flutter-action@v2
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
+          flutter-version: '3.24.5'
           channel: 'stable'
-      - run: flutter create . --platforms=android --project-name suj_translator
-      - name: Configure App Name & Storage Permissions
+
+      - name: Generate Struktur Android
+        run: flutter create . --platforms=android
+
+      - name: Atur Nama Aplikasi & Izin Penyimpanan
         run: |
-          sed -i 's/android:label="suj_translator"/android:label="SUJ-TRANSLATOR"/g' android/app/src/main/AndroidManifest.xml
-          sed -i '/<application/i \    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>' android/app/src/main/AndroidManifest.xml
-      - run: flutter pub get
-      - run: flutter build apk --release
-      - name: Upload APK
+          python3 -c '
+          path = "android/app/src/main/AndroidManifest.xml"
+          with open(path, "r") as f:
+              data = f.read()
+          data = data.replace("android:label=\"suj_translator\"", "android:label=\"SUJ-TRANSLATOR\"")
+          perms = """    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+          """
+          data = data.replace("<application", perms + "<application")
+          with open(path, "w") as f:
+              f.write(data)
+          '
+
+      - name: Update Kotlin & Gradle Compatibility
+        run: |
+          python3 -c '
+          import glob
+          for path in glob.glob("android/**/build.gradle*", recursive=True):
+              with open(path, "r") as f:
+                  content = f.read()
+              content = content.replace("minSdk = flutter.minSdkVersion", "minSdk = 21")
+              content = content.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 21")
+              with open(path, "w") as f:
+                  f.write(content)
+          '
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release --no-tree-shake-icons
+
+      - name: Upload SUJ-TRANSLATOR APK
         uses: actions/upload-artifact@v4
         with:
           name: SUJ-TRANSLATOR-APK
