@@ -5,19 +5,39 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
-class AmLayerBeatData {
+class XmlPhotoSlot {
+  final int index;
+  final String label;
+  final String originalSourcePath;
   final int startTimeMs;
   final int endTimeMs;
   final int durationMs;
   final List<Map<String, dynamic>> keyframes;
   final List<String> detectedEffects;
 
-  AmLayerBeatData({
+  XmlPhotoSlot({
+    required this.index,
+    required this.label,
+    required this.originalSourcePath,
     required this.startTimeMs,
     required this.endTimeMs,
     required this.durationMs,
     required this.keyframes,
     required this.detectedEffects,
+  });
+}
+
+class XmlAudioTrackData {
+  final String label;
+  final String originalSourcePath;
+  final int startTimeMs;
+  final int durationMs;
+
+  XmlAudioTrackData({
+    required this.label,
+    required this.originalSourcePath,
+    required this.startTimeMs,
+    required this.durationMs,
   });
 }
 
@@ -30,8 +50,8 @@ class SujTranslatorEngine {
     return '${part(8)}-${part(4)}-${part(4)}-${part(4)}-${part(12)}';
   }
 
-  /// 1. Membaca seluruh Beat, Keyframe Bezier, & Efek JJ dari XML Alight Motion
-  static Map<String, dynamic> parseXmlScene(String xmlContent) {
+  /// Pemindai Struktur Lengkap XML Alight Motion (Membaca semua foto, audio, beat, efek, & keyframe)
+  static Map<String, dynamic> deepScanAmXml(String xmlContent) {
     final document = XmlDocument.parse(xmlContent);
     final scene = document.findAllElements('scene').firstOrNull;
 
@@ -43,120 +63,175 @@ class SujTranslatorEngine {
     final height = int.tryParse(scene.getAttribute('height') ?? '1920') ?? 1920;
     final sceneTotalMs = int.tryParse(scene.getAttribute('totalTime') ?? '5000') ?? 5000;
 
-    final allLayers = scene.children.whereType<XmlElement>().where(
-          (el) => ['shape', 'media', 'null', 'group'].contains(el.name.local),
+    // 1. Pindai penanda beat (bookmarks/markers) di dalam XML jika ada
+    List<int> beatMarkersMs = [];
+    for (final marker in document.findAllElements('bookmark')) {
+      final t = int.tryParse(marker.getAttribute('t') ?? '');
+      if (t != null) beatMarkersMs.add(t);
+    }
+
+    // 2. Pindai seluruh layer secara rekursif (termasuk yang ada di dalam <group>)
+    final allElements = scene.findAllElements('*').where(
+          (el) => ['media', 'shape', 'null', 'audio'].contains(el.name.local),
         ).toList();
 
-    allLayers.sort((a, b) {
-      final startA = int.tryParse(a.getAttribute('startTime') ?? '0') ?? 0;
-      final startB = int.tryParse(b.getAttribute('startTime') ?? '0') ?? 0;
-      return startA.compareTo(startB);
-    });
+    List<XmlPhotoSlot> photoSlots = [];
+    List<XmlAudioTrackData> audioTracks = [];
+    Map<String, XmlElement> nullControllers = {};
 
-    List<AmLayerBeatData> layersData = [];
+    // Kumpulkan Null Object penggerak kamera jika ada
+    for (final el in allElements) {
+      if (el.name.local == 'null') {
+        final id = el.getAttribute('id') ?? '';
+        if (id.isNotEmpty) nullControllers[id] = el;
+      }
+    }
 
-    for (int idx = 0; idx < allLayers.length; idx++) {
-      final layer = allLayers[idx];
-      final startMs = int.tryParse(layer.getAttribute('startTime') ?? '0') ?? 0;
-      final endMs = int.tryParse(layer.getAttribute('endTime') ?? '$sceneTotalMs') ?? sceneTotalMs;
+    int photoCounter = 0;
+
+    for (final el in allElements) {
+      final tag = el.name.local;
+      final label = el.getAttribute('label') ?? '';
+      final src = el.getAttribute('src') ?? el.getAttribute('uri') ?? '';
+      final startMs = int.tryParse(el.getAttribute('startTime') ?? '0') ?? 0;
+      final endMs = int.tryParse(el.getAttribute('endTime') ?? '$sceneTotalMs') ?? sceneTotalMs;
       final durationMs = (endMs - startMs) > 50 ? (endMs - startMs) : 500;
 
-      Map<String, List<Map<String, dynamic>>> groupedKeyframes = {
-        "KFTypeScaleX": [],
-        "KFTypeScaleY": [],
-        "KFTypePositionX": [],
-        "KFTypePositionY": [],
-        "KFTypeRotation": [],
-        "KFTypeAlpha": [],
-      };
+      // Deteksi apakah elemen ini adalah Audio/Lagu
+      final isAudioTag = tag == 'audio' ||
+          src.toLowerCase().endsWith('.mp3') ||
+          src.toLowerCase().endsWith('.m4a') ||
+          src.toLowerCase().endsWith('.wav') ||
+          src.toLowerCase().endsWith('.aac') ||
+          label.toLowerCase().contains('audio') ||
+          label.toLowerCase().contains('lagu') ||
+          label.toLowerCase().contains('sound');
 
-      final properties = layer.findAllElements('property');
-      for (var prop in properties) {
-        final name = prop.getAttribute('name');
-        final keyframes = prop.findAllElements('kf');
-
-        for (var kf in keyframes) {
-          final timeNorm = double.tryParse(kf.getAttribute('t') ?? '0') ?? 0.0;
-          final rawValue = kf.getAttribute('v') ?? '1.0';
-          final easingAttr = kf.getAttribute('e') ?? '';
-          final timeOffsetMicros = (timeNorm * durationMs * 1000).round();
-
-          final bezierData = _parseBezierCurve(easingAttr);
-
-          if (name == 'scale') {
-            final parts = rawValue.split(',');
-            final sx = double.tryParse(parts[0]) ?? 1.0;
-            final sy = parts.length > 1 ? (double.tryParse(parts[1]) ?? sx) : sx;
-
-            groupedKeyframes["KFTypeScaleX"]!.add(
-              _createKeyframePoint(timeOffsetMicros, sx, bezierData),
-            );
-            groupedKeyframes["KFTypeScaleY"]!.add(
-              _createKeyframePoint(timeOffsetMicros, sy, bezierData),
-            );
-          } else if (name == 'pos') {
-            final parts = rawValue.split(',');
-            final px = ((double.tryParse(parts[0]) ?? (width / 2)) - (width / 2)) / (width / 2);
-            final py = parts.length > 1
-                ? (((double.tryParse(parts[1]) ?? (height / 2)) - (height / 2)) / (height / 2))
-                : 0.0;
-
-            groupedKeyframes["KFTypePositionX"]!.add(
-              _createKeyframePoint(timeOffsetMicros, px, bezierData),
-            );
-            groupedKeyframes["KFTypePositionY"]!.add(
-              _createKeyframePoint(timeOffsetMicros, py, bezierData),
-            );
-          } else if (name == 'rot') {
-            final rot = double.tryParse(rawValue) ?? 0.0;
-            groupedKeyframes["KFTypeRotation"]!.add(
-              _createKeyframePoint(timeOffsetMicros, rot, bezierData),
-            );
-          } else if (name == 'opacity') {
-            final alpha = double.tryParse(rawValue) ?? 1.0;
-            groupedKeyframes["KFTypeAlpha"]!.add(
-              _createKeyframePoint(timeOffsetMicros, alpha, bezierData),
-            );
-          }
-        }
+      if (isAudioTag) {
+        audioTracks.add(XmlAudioTrackData(
+          label: label.isEmpty ? 'Audio_JJ_${audioTracks.length + 1}' : label,
+          originalSourcePath: src,
+          startTimeMs: startMs,
+          durationMs: durationMs,
+        ));
+        continue;
       }
 
-      List<String> detectedEffects = [];
-      final effects = layer.findAllElements('effect');
-      for (var eff in effects) {
-        final effId = (eff.getAttribute('id') ?? '').toLowerCase();
+      // Abaikan null object murni agar tidak dihitung sebagai foto terpisah
+      if (tag == 'null') continue;
 
-        if (effId.contains('oscillate') || effId.contains('shake') || effId.contains('swing')) {
-          detectedEffects.add('Shake');
-          _injectProceduralShakeKeyframes(groupedKeyframes, durationMs * 1000);
+      // Cek apakah layer ini memakai gambar/media atau memiliki keyframe gerakan
+      final hasFillImage = el.findAllElements('fill').any((f) => (f.getAttribute('type') ?? '') == 'media');
+      final hasProperties = el.findAllElements('property').isNotEmpty;
+      final hasEffects = el.findAllElements('effect').isNotEmpty;
+
+      if (tag == 'media' || hasFillImage || hasProperties || hasEffects) {
+        photoCounter++;
+        Map<String, List<Map<String, dynamic>>> groupedKeyframes = {
+          "KFTypeScaleX": [],
+          "KFTypeScaleY": [],
+          "KFTypePositionX": [],
+          "KFTypePositionY": [],
+          "KFTypeRotation": [],
+          "KFTypeAlpha": [],
+        };
+
+        // Gabungkan properti layer ini + properti parent Null Object jika terhubung
+        List<XmlElement> propertySources = [...el.findAllElements('property')];
+        final parentId = el.getAttribute('parent') ?? '';
+        if (parentId.isNotEmpty && nullControllers.containsKey(parentId)) {
+          propertySources.addAll(nullControllers[parentId]!.findAllElements('property'));
         }
-        if (effId.contains('exposure') || effId.contains('brightness') || effId.contains('gamma')) {
-          detectedEffects.add('Flash');
-          _injectProceduralFlashKeyframes(groupedKeyframes, durationMs * 1000);
-        }
-        if (effId.contains('tile') || effId.contains('mirror')) {
-          detectedEffects.add('Mirror');
-          if (groupedKeyframes["KFTypeScaleX"]!.isEmpty) {
-            groupedKeyframes["KFTypeScaleX"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
-            groupedKeyframes["KFTypeScaleY"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
+
+        for (var prop in propertySources) {
+          final name = prop.getAttribute('name');
+          final keyframes = prop.findAllElements('kf');
+
+          for (var kf in keyframes) {
+            final timeNorm = double.tryParse(kf.getAttribute('t') ?? '0') ?? 0.0;
+            final rawValue = kf.getAttribute('v') ?? '1.0';
+            final easingAttr = kf.getAttribute('e') ?? '';
+            final timeOffsetMicros = (timeNorm * durationMs * 1000).round();
+
+            final bezierData = _parseBezierCurve(easingAttr);
+
+            if (name == 'scale') {
+              final parts = rawValue.split(',');
+              final sx = double.tryParse(parts[0]) ?? 1.0;
+              final sy = parts.length > 1 ? (double.tryParse(parts[1]) ?? sx) : sx;
+
+              groupedKeyframes["KFTypeScaleX"]!.add(
+                _createKeyframePoint(timeOffsetMicros, sx, bezierData),
+              );
+              groupedKeyframes["KFTypeScaleY"]!.add(
+                _createKeyframePoint(timeOffsetMicros, sy, bezierData),
+              );
+            } else if (name == 'pos') {
+              final parts = rawValue.split(',');
+              final px = ((double.tryParse(parts[0]) ?? (width / 2)) - (width / 2)) / (width / 2);
+              final py = parts.length > 1
+                  ? (((double.tryParse(parts[1]) ?? (height / 2)) - (height / 2)) / (height / 2))
+                  : 0.0;
+
+              groupedKeyframes["KFTypePositionX"]!.add(
+                _createKeyframePoint(timeOffsetMicros, px, bezierData),
+              );
+              groupedKeyframes["KFTypePositionY"]!.add(
+                _createKeyframePoint(timeOffsetMicros, py, bezierData),
+              );
+            } else if (name == 'rot') {
+              final rot = double.tryParse(rawValue) ?? 0.0;
+              groupedKeyframes["KFTypeRotation"]!.add(
+                _createKeyframePoint(timeOffsetMicros, rot, bezierData),
+              );
+            } else if (name == 'opacity') {
+              final alpha = double.tryParse(rawValue) ?? 1.0;
+              groupedKeyframes["KFTypeAlpha"]!.add(
+                _createKeyframePoint(timeOffsetMicros, alpha, bezierData),
+              );
+            }
           }
         }
-      }
 
-      List<Map<String, dynamic>> commonKeyframes = [];
-      groupedKeyframes.forEach((propType, points) {
-        if (points.isNotEmpty) {
-          points.sort((a, b) => (a['time_offset'] as int).compareTo(b['time_offset'] as int));
-          commonKeyframes.add({
-            "id": _generateCapCutUuid(idx + propType.hashCode),
-            "property_type": propType,
-            "keyframe_list": points,
-          });
+        // Deteksi & terjemahkan Efek JJ pada layer ini
+        List<String> detectedEffects = [];
+        final effects = el.findAllElements('effect');
+        for (var eff in effects) {
+          final effId = (eff.getAttribute('id') ?? '').toLowerCase();
+
+          if (effId.contains('oscillate') || effId.contains('shake') || effId.contains('swing')) {
+            detectedEffects.add('Shake');
+            _injectProceduralShakeKeyframes(groupedKeyframes, durationMs * 1000);
+          }
+          if (effId.contains('exposure') || effId.contains('brightness') || effId.contains('gamma')) {
+            detectedEffects.add('Flash');
+            _injectProceduralFlashKeyframes(groupedKeyframes, durationMs * 1000);
+          }
+          if (effId.contains('tile') || effId.contains('mirror')) {
+            detectedEffects.add('Mirror');
+            if (groupedKeyframes["KFTypeScaleX"]!.isEmpty) {
+              groupedKeyframes["KFTypeScaleX"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
+              groupedKeyframes["KFTypeScaleY"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
+            }
+          }
         }
-      });
 
-      if (commonKeyframes.isNotEmpty || detectedEffects.isNotEmpty || layer.name.local == 'media') {
-        layersData.add(AmLayerBeatData(
+        List<Map<String, dynamic>> commonKeyframes = [];
+        groupedKeyframes.forEach((propType, points) {
+          if (points.isNotEmpty) {
+            points.sort((a, b) => (a['time_offset'] as int).compareTo(b['time_offset'] as int));
+            commonKeyframes.add({
+              "id": _generateCapCutUuid(photoCounter + propType.hashCode),
+              "property_type": propType,
+              "keyframe_list": points,
+            });
+          }
+        });
+
+        photoSlots.add(XmlPhotoSlot(
+          index: photoCounter,
+          label: label.isEmpty ? 'Foto_$photoCounter' : label,
+          originalSourcePath: src,
           startTimeMs: startMs,
           endTimeMs: endMs,
           durationMs: durationMs,
@@ -166,33 +241,35 @@ class SujTranslatorEngine {
       }
     }
 
-    if (layersData.isEmpty) {
-      throw Exception("Tidak ditemukan layer beat atau keyframe JJ di dalam XML ini.");
+    // Urutkan slot foto sesuai waktu kemunculannya di timeline XML (startTime)
+    photoSlots.sort((a, b) => a.startTimeMs.compareTo(b.startTimeMs));
+
+    if (photoSlots.isEmpty) {
+      throw Exception("Struktur XML tidak memiliki layer foto/gerakan yang dapat dibaca.");
     }
 
     return {
       "width": width,
       "height": height,
       "totalTimeMs": sceneTotalMs,
-      "layers": layersData,
+      "photoSlots": photoSlots,
+      "audioTracks": audioTracks,
+      "beatMarkersMs": beatMarkersMs,
     };
   }
 
-  /// 2. Membangun Proyek CapCut Lengkap + Membungkus Foto & Audio Asli ke Dalam ZIP
-  static Future<Map<String, dynamic>> buildFullCapCutProjectZip({
+  /// Membangun Proyek CapCut Lengkap (.ZIP) murni dari struktur XML AM
+  static Future<Map<String, dynamic>> convertXmlToCompleteProjectZip({
     required String xmlContent,
     required String customProjectName,
-    required List<String> photoPaths,
-    String? audioPath,
   }) async {
-    if (photoPaths.isEmpty) {
-      throw Exception("Pilih minimal 1 foto dari galeri HP Anda terlebih dahulu!");
-    }
-
-    final parsed = parseXmlScene(xmlContent);
-    final int width = parsed['width'];
-    final int height = parsed['height'];
-    final List<AmLayerBeatData> xmlBeats = parsed['layers'];
+    final scan = deepScanAmXml(xmlContent);
+    final int width = scan['width'];
+    final int height = scan['height'];
+    final int sceneTotalMs = scan['totalTimeMs'];
+    final List<XmlPhotoSlot> photoSlots = scan['photoSlots'];
+    final List<XmlAudioTrackData> xmlAudios = scan['audioTracks'];
+    final List<int> beatMarkersMs = scan['beatMarkersMs'];
 
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final nowMicros = DateTime.now().millisecondsSinceEpoch * 1000;
@@ -213,26 +290,6 @@ class SujTranslatorEngine {
       archive.addFile(ArchiveFile('$safeFolderName/$relativePath', bytes.length, bytes));
     }
 
-    // 1. Masukkan file fisik Foto ke dalam folder video/ di dalam ZIP
-    List<Map<String, dynamic>> registeredPhotos = [];
-    for (int p = 0; p < photoPaths.length; p++) {
-      final file = File(photoPaths[p]);
-      final bytes = await file.readAsBytes();
-      final ext = file.path.split('.').last.toLowerCase();
-      final photoUuid = _generateCapCutUuid(200 + p);
-      final internalRelPath = "video/$photoUuid.$ext";
-      final capcutFullPath = "/storage/emulated/0/Android/data/com.lemon.lvoverseas/files/new_drafts/$safeFolderName/$internalRelPath";
-
-      archive.addFile(ArchiveFile('$safeFolderName/$internalRelPath', bytes.length, bytes));
-
-      registeredPhotos.add({
-        "matId": photoUuid,
-        "name": file.uri.pathSegments.last,
-        "fullPath": capcutFullPath,
-      });
-    }
-
-    // 2. Susun Beat Timeline, Keyframe JJ, & Efek CapCut untuk setiap potongan beat XML
     List<Map<String, dynamic>> videoMaterials = [];
     List<Map<String, dynamic>> metaMaterialsValue = [];
     List<Map<String, dynamic>> videoSegments = [];
@@ -240,21 +297,38 @@ class SujTranslatorEngine {
     List<Map<String, dynamic>> effectSegments = [];
     Set<String> appliedEffectsSummary = {};
 
-    int currentStartMicros = 0;
+    int currentTimelineMicros = 0;
+    int embeddedLocalPhotosCount = 0;
 
-    for (int i = 0; i < xmlBeats.length; i++) {
-      final beat = xmlBeats[i];
-      final durationMicros = beat.durationMs * 1000;
-      // Putar foto yang dipilih secara bergantian di setiap ketukan beat XML
-      final photoInfo = registeredPhotos[i % registeredPhotos.length];
-      final matId = photoInfo['matId'] as String;
+    // 1. Masukkan semua slot Foto sesuai jumlah & struktur di XML
+    for (int i = 0; i < photoSlots.length; i++) {
+      final slot = photoSlots[i];
+      final durationMicros = slot.durationMs * 1000;
+      final matId = _generateCapCutUuid(200 + i);
       final segId = _generateCapCutUuid(600 + i);
+
+      String fileName = "Foto_${i + 1}_${slot.label.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}.png";
+      String capcutTargetPath = "/storage/emulated/0/Android/data/com.lemon.lvoverseas/files/new_drafts/$safeFolderName/video/$matId.png";
+
+      // Jika file foto asli dari path XML masih ada di penyimpanan HP, langsung bungkus masuk ke ZIP!
+      final cleanSrcPath = slot.originalSourcePath.replaceFirst('file://', '');
+      if (cleanSrcPath.isNotEmpty) {
+        final localFile = File(cleanSrcPath);
+        if (await localFile.exists()) {
+          final bytes = await localFile.readAsBytes();
+          final ext = localFile.path.split('.').last.toLowerCase();
+          archive.addFile(ArchiveFile('$safeFolderName/video/$matId.$ext', bytes.length, bytes));
+          capcutTargetPath = "/storage/emulated/0/Android/data/com.lemon.lvoverseas/files/new_drafts/$safeFolderName/video/$matId.$ext";
+          fileName = localFile.uri.pathSegments.last;
+          embeddedLocalPhotosCount++;
+        }
+      }
 
       videoMaterials.add({
         "id": matId,
         "local_material_id": matId,
-        "material_name": photoInfo['name'],
-        "path": photoInfo['fullPath'],
+        "material_name": fileName,
+        "path": capcutTargetPath,
         "type": "photo",
         "width": width,
         "height": height,
@@ -264,8 +338,8 @@ class SujTranslatorEngine {
       metaMaterialsValue.add({
         "create_time": nowSec,
         "duration": durationMicros,
-        "extra_info": photoInfo['name'],
-        "file_Path": photoInfo['fullPath'],
+        "extra_info": fileName,
+        "file_Path": capcutTargetPath,
         "height": height,
         "id": matId,
         "import_time": nowSec,
@@ -282,19 +356,19 @@ class SujTranslatorEngine {
         "id": segId,
         "material_id": matId,
         "source_timerange": {"duration": durationMicros, "start": 0},
-        "target_timerange": {"duration": durationMicros, "start": currentStartMicros},
-        "common_keyframes": beat.keyframes,
+        "target_timerange": {"duration": durationMicros, "start": currentTimelineMicros},
+        "common_keyframes": slot.keyframes,
         "volume": 1.0,
         "speed": 1.0,
         "visible": true,
       });
 
-      // Tambahkan Efek CapCut jika terdeteksi di beat XML ini
-      for (final effName in beat.detectedEffects) {
+      // Pasang Efek CapCut sesuai deteksi di slot XML ini
+      for (final effName in slot.detectedEffects) {
         final effMatId = _generateCapCutUuid(900 + i + effName.hashCode);
         final effSegId = _generateCapCutUuid(1200 + i + effName.hashCode);
 
-        String capcutEffectId = "7013426508340071685"; // Default: Shake / Guncangan
+        String capcutEffectId = "7013426508340071685";
         String capcutEffectTitle = "Shake";
 
         if (effName == 'Mirror') {
@@ -316,60 +390,92 @@ class SujTranslatorEngine {
         effectSegments.add({
           "id": effSegId,
           "material_id": effMatId,
-          "target_timerange": {"duration": durationMicros, "start": currentStartMicros},
+          "target_timerange": {"duration": durationMicros, "start": currentTimelineMicros},
           "visible": true,
         });
 
         appliedEffectsSummary.add(capcutEffectTitle);
       }
 
-      currentStartMicros += durationMicros;
+      currentTimelineMicros += durationMicros;
     }
 
-    final totalDurationMicros = currentStartMicros > 0 ? currentStartMicros : 5000000;
+    final totalDurationMicros = currentTimelineMicros > 0 ? currentTimelineMicros : (sceneTotalMs * 1000);
 
-    // 3. Masukkan File Audio/Lagu JJ jika dipilih pengguna
+    // 2. Masukkan Track Audio & Penanda Beat dari XML ke CapCut
     List<Map<String, dynamic>> audioMaterials = [];
     List<Map<String, dynamic>> audioSegments = [];
-    bool hasAudioIncluded = false;
+    int embeddedLocalAudiosCount = 0;
 
-    if (audioPath != null && audioPath.isNotEmpty) {
-      final audioFile = File(audioPath);
-      if (await audioFile.exists()) {
-        final audioBytes = await audioFile.readAsBytes();
-        final ext = audioFile.path.split('.').last.toLowerCase();
-        final audioUuid = _generateCapCutUuid(400);
-        final audioSegId = _generateCapCutUuid(401);
-        final internalAudioRelPath = "audio/$audioUuid.$ext";
-        final capcutAudioFullPath =
-            "/storage/emulated/0/Android/data/com.lemon.lvoverseas/files/new_drafts/$safeFolderName/$internalAudioRelPath";
+    final audioSourceList = xmlAudios.isNotEmpty
+        ? xmlAudios
+        : [
+            XmlAudioTrackData(
+              label: "Beat_Audio_XML.mp3",
+              originalSourcePath: "",
+              startTimeMs: 0,
+              durationMs: totalDurationMicros ~/ 1000,
+            )
+          ];
 
-        archive.addFile(ArchiveFile('$safeFolderName/$internalAudioRelPath', audioBytes.length, audioBytes));
+    for (int a = 0; a < audioSourceList.length; a++) {
+      final aud = audioSourceList[a];
+      final audMatId = _generateCapCutUuid(400 + a);
+      final audSegId = _generateCapCutUuid(450 + a);
+      final audDurMicros = (aud.durationMs * 1000) > 0 ? (aud.durationMs * 1000) : totalDurationMicros;
 
-        audioMaterials.add({
-          "id": audioUuid,
-          "local_material_id": audioUuid,
-          "name": audioFile.uri.pathSegments.last,
-          "path": capcutAudioFullPath,
-          "type": "extract_music",
-          "duration": totalDurationMicros,
-        });
+      String audioName = aud.label;
+      String capcutAudioPath =
+          "/storage/emulated/0/Android/data/com.lemon.lvoverseas/files/new_drafts/$safeFolderName/audio/$audMatId.mp3";
 
-        audioSegments.add({
-          "id": audioSegId,
-          "material_id": audioUuid,
-          "source_timerange": {"duration": totalDurationMicros, "start": 0},
-          "target_timerange": {"duration": totalDurationMicros, "start": 0},
-          "volume": 1.0,
-          "speed": 1.0,
-          "visible": true,
-        });
-
-        hasAudioIncluded = true;
+      final cleanAudPath = aud.originalSourcePath.replaceFirst('file://', '');
+      if (cleanAudPath.isNotEmpty) {
+        final localAudFile = File(cleanAudPath);
+        if (await localAudFile.exists()) {
+          final bytes = await localAudFile.readAsBytes();
+          final ext = localAudFile.path.split('.').last.toLowerCase();
+          archive.addFile(ArchiveFile('$safeFolderName/audio/$audMatId.$ext', bytes.length, bytes));
+          capcutAudioPath =
+              "/storage/emulated/0/Android/data/com.lemon.lvoverseas/files/new_drafts/$safeFolderName/audio/$audMatId.$ext";
+          audioName = localAudFile.uri.pathSegments.last;
+          embeddedLocalAudiosCount++;
+        }
       }
+
+      // Konversi titik beat XML ke format beat_points CapCut (mikrodetik)
+      final beatPointsMicros = beatMarkersMs.map((ms) => ms * 1000).toList();
+
+      audioMaterials.add({
+        "id": audMatId,
+        "local_material_id": audMatId,
+        "name": audioName,
+        "path": capcutAudioPath,
+        "type": "extract_music",
+        "duration": audDurMicros,
+        "beats": {
+          "ai_beats": {"beats_path": "", "beats_url": "", "melody_path": "", "melody_url": ""},
+          "enable_ai_beats": false,
+          "gear": 404,
+          "id": _generateCapCutUuid(480 + a),
+          "mode": 404,
+          "type": "beats",
+          "user_beats": beatPointsMicros,
+          "user_delete_ai_beats": null
+        }
+      });
+
+      audioSegments.add({
+        "id": audSegId,
+        "material_id": audMatId,
+        "source_timerange": {"duration": audDurMicros, "start": 0},
+        "target_timerange": {"duration": audDurMicros, "start": aud.startTimeMs * 1000},
+        "volume": 1.0,
+        "speed": 1.0,
+        "visible": true,
+      });
     }
 
-    // 4. Susun Tracks Lengkap (Video + Effect + Audio)
+    // 3. Gabungkan Semua Track ke Timeline CapCut
     List<Map<String, dynamic>> tracks = [
       {
         "attribute": 0,
@@ -379,6 +485,15 @@ class SujTranslatorEngine {
         "name": "",
         "segments": videoSegments,
         "type": "video",
+      },
+      {
+        "attribute": 0,
+        "flag": 0,
+        "id": audioTrackUuid,
+        "is_default_name": true,
+        "name": "",
+        "segments": audioSegments,
+        "type": "audio",
       }
     ];
 
@@ -394,19 +509,7 @@ class SujTranslatorEngine {
       });
     }
 
-    if (audioSegments.isNotEmpty) {
-      tracks.add({
-        "attribute": 0,
-        "flag": 0,
-        "id": audioTrackUuid,
-        "is_default_name": true,
-        "name": "",
-        "segments": audioSegments,
-        "type": "audio",
-      });
-    }
-
-    // 5. Bangun draft_content.json Utama
+    // 4. draft_content.json Utama
     final Map<String, dynamic> draftContent = {
       "canvas_config": {"width": width, "height": height, "ratio": "original"},
       "color_space": 0,
@@ -457,7 +560,7 @@ class SujTranslatorEngine {
 
     final draftContentString = jsonEncode(draftContent);
 
-    // 6. Bangun draft_meta_info.json
+    // 5. draft_meta_info.json
     final Map<String, dynamic> draftMetaInfo = {
       "draft_cloud_capcut_purchase_info": "",
       "draft_cloud_last_action_download": false,
@@ -466,7 +569,7 @@ class SujTranslatorEngine {
       "draft_cloud_template_id": "",
       "draft_cloud_tutorial_info": "",
       "draft_cloud_videocut_purchase_info": "",
-      "draft_cover": registeredPhotos.first['fullPath'],
+      "draft_cover": videoMaterials.first['path'],
       "draft_deeplink_url": "",
       "draft_enterprise_info": {
         "draft_enterprise_extra": "",
@@ -527,7 +630,7 @@ real_edit_wf_seconds=1
       "version": 1
     });
 
-    // 7. Tulis seluruh struktur folder proyek CapCut ke dalam ZIP
+    // 6. Tulis seluruh struktur folder proyek CapCut ke dalam Archive ZIP
     addTextFile('draft_content.json', draftContentString);
     addTextFile('draft_content.json.bak', draftContentString);
     addTextFile('template-2.tmp', draftContentString);
@@ -558,9 +661,11 @@ real_edit_wf_seconds=1
       "zipBytes": Uint8List.fromList(zipBytes),
       "folderName": safeFolderName,
       "projectName": customProjectName.trim(),
-      "beatsCount": xmlBeats.length,
-      "photosCount": photoPaths.length,
-      "hasAudio": hasAudioIncluded,
+      "xmlPhotosCount": photoSlots.length,
+      "embeddedPhotosCount": embeddedLocalPhotosCount,
+      "xmlAudiosCount": xmlAudios.length,
+      "embeddedAudiosCount": embeddedLocalAudiosCount,
+      "beatMarkersCount": beatMarkersMs.length,
       "durationSec": (totalDurationMicros / 1000000).toStringAsFixed(2),
       "effectsList": appliedEffectsSummary.toList(),
     };
