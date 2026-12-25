@@ -25,35 +25,39 @@ jobs:
           channel: 'stable'
 
       - name: Generate Struktur Android
-        run: flutter create . --platforms=android
+        run: flutter create . --platforms=android --project-name suj_translator
 
-      - name: Atur Nama Aplikasi & Izin Penyimpanan
+      - name: Konfigurasi Manifest & Gradle
         run: |
           python3 -c '
-          path = "android/app/src/main/AndroidManifest.xml"
-          with open(path, "r") as f:
-              data = f.read()
-          data = data.replace("android:label=\"suj_translator\"", "android:label=\"SUJ-TRANSLATOR\"")
+          import glob, re
+
+          # 1. Ubah nama aplikasi di HP menjadi SUJ-TRANSLATOR & tambah izin penyimpanan
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r") as f:
+              manifest = f.read()
+          manifest = re.sub(r"android:label=\"[^\"]*\"", "android:label=\"SUJ-TRANSLATOR\"", manifest, count=1)
           perms = """    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
               <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
           """
-          data = data.replace("<application", perms + "<application")
-          with open(path, "w") as f:
-              f.write(data)
-          '
+          if "MANAGE_EXTERNAL_STORAGE" not in manifest:
+              manifest = manifest.replace("<application", perms + "<application")
+          with open(manifest_path, "w") as f:
+              f.write(manifest)
 
-      - name: Update Kotlin & Gradle Compatibility
-        run: |
-          python3 -c '
-          import glob
-          for path in glob.glob("android/**/build.gradle*", recursive=True):
+          # 2. Paksa compileSdk 34, minSdk 21, dan targetSdk 34
+          for path in glob.glob("android/app/build.gradle*", recursive=True):
               with open(path, "r") as f:
-                  content = f.read()
-              content = content.replace("minSdk = flutter.minSdkVersion", "minSdk = 21")
-              content = content.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 21")
+                  gradle = f.read()
+              gradle = gradle.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 34")
+              gradle = gradle.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 34")
+              gradle = gradle.replace("minSdk = flutter.minSdkVersion", "minSdk = 21")
+              gradle = gradle.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 21")
+              gradle = gradle.replace("targetSdk = flutter.targetSdkVersion", "targetSdk = 34")
+              gradle = gradle.replace("targetSdkVersion flutter.targetSdkVersion", "targetSdkVersion 34")
               with open(path, "w") as f:
-                  f.write(content)
+                  f.write(gradle)
           '
 
       - name: Install Dependencies
