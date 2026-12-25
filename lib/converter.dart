@@ -1,412 +1,262 @@
-import 'dart:convert';
-import 'dart:math';
-import 'dart:typed_data';
-import 'package:archive/archive.dart';
-import 'package:xml/xml.dart';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'converter.dart';
 
-class AmLayerBeatData {
-  final int startTimeMs;
-  final int endTimeMs;
-  final int durationMs;
-  final List<Map<String, dynamic>> keyframes;
-  final List<String> detectedEffects;
-
-  AmLayerBeatData({
-    required this.startTimeMs,
-    required this.endTimeMs,
-    required this.durationMs,
-    required this.keyframes,
-    required this.detectedEffects,
-  });
+void main() {
+  runApp(const SujTranslatorApp());
 }
 
-class SujTranslatorEngine {
-  /// 1. Parsing seluruh layer XML AM (Beat timing, multi-foto, Bezier JJ, & efek)
-  static List<AmLayerBeatData> parseCompleteAmXml(String xmlContent) {
-    final document = XmlDocument.parse(xmlContent);
-    final scene = document.findAllElements('scene').firstOrNull;
+class SujTranslatorApp extends StatelessWidget {
+  const SujTranslatorApp({super.key});
 
-    if (scene == null) {
-      throw Exception("Format XML tidak valid: Tag <scene> tidak ditemukan.");
-    }
-
-    final width = int.tryParse(scene.getAttribute('width') ?? '1080') ?? 1080;
-    final height = int.tryParse(scene.getAttribute('height') ?? '1920') ?? 1920;
-    final sceneTotalMs = int.tryParse(scene.getAttribute('totalTime') ?? '5000') ?? 5000;
-
-    final allLayers = scene.children.whereType<XmlElement>().where(
-          (el) => ['shape', 'media', 'null', 'group'].contains(el.name.local),
-        ).toList();
-
-    allLayers.sort((a, b) {
-      final startA = int.tryParse(a.getAttribute('startTime') ?? '0') ?? 0;
-      final startB = int.tryParse(b.getAttribute('startTime') ?? '0') ?? 0;
-      return startA.compareTo(startB);
-    });
-
-    List<AmLayerBeatData> parsedBeats = [];
-
-    for (int idx = 0; idx < allLayers.length; idx++) {
-      final layer = allLayers[idx];
-      final startMs = int.tryParse(layer.getAttribute('startTime') ?? '0') ?? 0;
-      final endMs = int.tryParse(layer.getAttribute('endTime') ?? '$sceneTotalMs') ?? sceneTotalMs;
-      final durationMs = (endMs - startMs) > 50 ? (endMs - startMs) : 500;
-
-      Map<String, List<Map<String, dynamic>>> groupedKeyframes = {
-        "KFTypeScaleX": [],
-        "KFTypeScaleY": [],
-        "KFTypePositionX": [],
-        "KFTypePositionY": [],
-        "KFTypeRotation": [],
-        "KFTypeAlpha": [],
-      };
-
-      final properties = layer.findAllElements('property');
-      for (var prop in properties) {
-        final name = prop.getAttribute('name');
-        final keyframes = prop.findAllElements('kf');
-
-        for (var kf in keyframes) {
-          final timeNorm = double.tryParse(kf.getAttribute('t') ?? '0') ?? 0.0;
-          final rawValue = kf.getAttribute('v') ?? '1.0';
-          final easingAttr = kf.getAttribute('e') ?? '';
-          final timeOffsetMicros = (timeNorm * durationMs * 1000).round();
-
-          final bezierData = _parseBezierCurve(easingAttr);
-
-          if (name == 'scale') {
-            final parts = rawValue.split(',');
-            final sx = double.tryParse(parts[0]) ?? 1.0;
-            final sy = parts.length > 1 ? (double.tryParse(parts[1]) ?? sx) : sx;
-
-            groupedKeyframes["KFTypeScaleX"]!.add(
-              _createKeyframePoint(timeOffsetMicros, sx, bezierData),
-            );
-            groupedKeyframes["KFTypeScaleY"]!.add(
-              _createKeyframePoint(timeOffsetMicros, sy, bezierData),
-            );
-          } else if (name == 'pos') {
-            final parts = rawValue.split(',');
-            final px = ((double.tryParse(parts[0]) ?? (width / 2)) - (width / 2)) / (width / 2);
-            final py = parts.length > 1
-                ? (((double.tryParse(parts[1]) ?? (height / 2)) - (height / 2)) / (height / 2))
-                : 0.0;
-
-            groupedKeyframes["KFTypePositionX"]!.add(
-              _createKeyframePoint(timeOffsetMicros, px, bezierData),
-            );
-            groupedKeyframes["KFTypePositionY"]!.add(
-              _createKeyframePoint(timeOffsetMicros, py, bezierData),
-            );
-          } else if (name == 'rot') {
-            final rot = double.tryParse(rawValue) ?? 0.0;
-            groupedKeyframes["KFTypeRotation"]!.add(
-              _createKeyframePoint(timeOffsetMicros, rot, bezierData),
-            );
-          } else if (name == 'opacity') {
-            final alpha = double.tryParse(rawValue) ?? 1.0;
-            groupedKeyframes["KFTypeAlpha"]!.add(
-              _createKeyframePoint(timeOffsetMicros, alpha, bezierData),
-            );
-          }
-        }
-      }
-
-      List<String> detectedEffects = [];
-      final effects = layer.findAllElements('effect');
-      for (var eff in effects) {
-        final effId = (eff.getAttribute('id') ?? '').toLowerCase();
-
-        if (effId.contains('oscillate') || effId.contains('shake') || effId.contains('swing')) {
-          detectedEffects.add('Shake/Ayun JJ');
-          _injectProceduralShakeKeyframes(groupedKeyframes, durationMs * 1000);
-        }
-        if (effId.contains('exposure') || effId.contains('brightness') || effId.contains('gamma')) {
-          detectedEffects.add('Kedip/Flash JJ');
-          _injectProceduralFlashKeyframes(groupedKeyframes, durationMs * 1000);
-        }
-        if (effId.contains('tile') || effId.contains('mirror')) {
-          detectedEffects.add('Ubin/Mirror (Zoom)');
-          if (groupedKeyframes["KFTypeScaleX"]!.isEmpty) {
-            groupedKeyframes["KFTypeScaleX"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
-            groupedKeyframes["KFTypeScaleY"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
-          }
-        }
-      }
-
-      List<Map<String, dynamic>> commonKeyframes = [];
-      groupedKeyframes.forEach((propType, points) {
-        if (points.isNotEmpty) {
-          points.sort((a, b) => (a['time_offset'] as int).compareTo(b['time_offset'] as int));
-          commonKeyframes.add({
-            "id": "group_${propType}_$idx",
-            "property_type": propType,
-            "keyframe_list": points,
-          });
-        }
-      });
-
-      if (commonKeyframes.isNotEmpty || detectedEffects.isNotEmpty) {
-        parsedBeats.add(AmLayerBeatData(
-          startTimeMs: startMs,
-          endTimeMs: endMs,
-          durationMs: durationMs,
-          keyframes: commonKeyframes,
-          detectedEffects: detectedEffects.toSet().toList(),
-        ));
-      }
-    }
-
-    if (parsedBeats.isEmpty) {
-      throw Exception("Tidak ditemukan data keyframe atau efek JJ pada XML ini.");
-    }
-
-    return parsedBeats;
-  }
-
-  /// 2. Proses Bongkar ZIP Proyek CapCut -> Suntik Semua JSON & Timelines -> Bungkus Ulang ke ZIP Baru
-  static Map<String, dynamic> processCapCutZipBundle({
-    required Uint8List zipBytes,
-    required String xmlContent,
-    required bool syncBeatDuration,
-    required bool loopPatternToAllPhotos,
-  }) {
-    final beatLayers = parseCompleteAmXml(xmlContent);
-    final inputArchive = ZipDecoder().decodeBytes(zipBytes);
-    final outputArchive = Archive();
-
-    int updatedJsonFilesCount = 0;
-    int clipsInjected = 0;
-    int totalPhotos = 0;
-    bool hasAudio = false;
-    Set<String> allEffects = {};
-
-    for (final file in inputArchive) {
-      if (!file.isFile) {
-        outputArchive.addFile(ArchiveFile(file.name, 0, Uint8List(0)));
-        continue;
-      }
-
-      final fileNameLower = file.name.toLowerCase();
-
-      // Targetkan semua draft_content.json (termasuk di dalam subfolder Timelines/) dan template-2.tmp
-      final isTargetDraftJson = fileNameLower.endsWith('draft_content.json') ||
-          fileNameLower.endsWith('template-2.tmp');
-
-      if (isTargetDraftJson) {
-        try {
-          final rawString = utf8.decode(file.content as List<int>);
-          final jsonResult = _injectIntoSingleDraftString(
-            existingDraftJson: rawString,
-            beatLayers: beatLayers,
-            syncBeatDuration: syncBeatDuration,
-            loopPatternToAllPhotos: loopPatternToAllPhotos,
-          );
-
-          final encodedBytes = utf8.encode(jsonResult['updatedJson'] as String);
-          outputArchive.addFile(ArchiveFile(file.name, encodedBytes.length, encodedBytes));
-
-          updatedJsonFilesCount++;
-          clipsInjected = jsonResult['clipsInjected'] as int;
-          totalPhotos = jsonResult['totalPhotosInCapCut'] as int;
-          hasAudio = jsonResult['hasAudio'] as bool;
-          allEffects.addAll(jsonResult['effectsList'] as List<String>);
-          continue;
-        } catch (_) {
-          // Jika file .tmp bukan JSON valid, salin apa adanya tanpa merusak arsip
-        }
-      }
-
-      // Salin semua file lain (video/, Resources/, draft_meta_info.json, draft_settings, dll.) secara utuh
-      outputArchive.addFile(ArchiveFile(file.name, file.size, file.content));
-    }
-
-    if (updatedJsonFilesCount == 0) {
-      throw Exception("File draft_content.json tidak ditemukan di dalam ZIP ini! Pastikan Anda mengompres folder proyek CapCut (misalnya 1216-01).");
-    }
-
-    final outputZipBytes = ZipEncoder().encode(outputArchive);
-    if (outputZipBytes == null) {
-      throw Exception("Gagal mengemas ulang file ZIP.");
-    }
-
-    return {
-      "zipBytes": Uint8List.fromList(outputZipBytes),
-      "updatedFilesCount": updatedJsonFilesCount,
-      "clipsInjected": clipsInjected,
-      "totalPhotos": totalPhotos,
-      "xmlBeatsCount": beatLayers.length,
-      "effectsList": allEffects.toList(),
-      "hasAudio": hasAudio,
-    };
-  }
-
-  /// Suntik keyframe & beat ke satu string JSON draf CapCut
-  static Map<String, dynamic> _injectIntoSingleDraftString({
-    required String existingDraftJson,
-    required List<AmLayerBeatData> beatLayers,
-    required bool syncBeatDuration,
-    required bool loopPatternToAllPhotos,
-  }) {
-    final Map<String, dynamic> draftData = jsonDecode(existingDraftJson);
-
-    if (draftData['tracks'] is! List || (draftData['tracks'] as List).isEmpty) {
-      throw Exception("Timeline proyek CapCut tidak ditemukan.");
-    }
-
-    final tracks = draftData['tracks'] as List;
-    final videoTrack = tracks.firstWhere(
-      (t) => t['type'] == 'video',
-      orElse: () => null,
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'SUJ-TRANSLATOR',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark(useMaterial3: true),
+      home: const TranslatorHomePage(),
     );
+  }
+}
 
-    if (videoTrack == null || videoTrack['segments'] is! List || (videoTrack['segments'] as List).isEmpty) {
-      throw Exception("Proyek CapCut kosong! Masukkan semua foto & lagu di CapCut dulu sebelum di-ZIP.");
-    }
+class TranslatorHomePage extends StatefulWidget {
+  const TranslatorHomePage({super.key});
 
-    final segments = videoTrack['segments'] as List;
-    int currentTimelineStartMicros = 0;
-    int injectedCount = 0;
-    Set<String> allEffects = {};
+  @override
+  State<TranslatorHomePage> createState() => _TranslatorHomePageState();
+}
 
-    for (int i = 0; i < segments.length; i++) {
-      if (!loopPatternToAllPhotos && i >= beatLayers.length) break;
+class _TranslatorHomePageState extends State<TranslatorHomePage> {
+  String _status = "Pilih file preset XML JJ, lalu tekan Simpan untuk membuat ZIP proyek CapCut.";
+  String? _selectedXmlPath;
+  String? _selectedXmlName;
+  String? _reportText;
+  bool _syncBeatDuration = true;
+  bool _loopPatternToAllPhotos = true;
+  bool _isProcessing = false;
 
-      final beatData = beatLayers[i % beatLayers.length];
-      final seg = segments[i];
-
-      int finalSegDurationMicros;
-      if (syncBeatDuration) {
-        finalSegDurationMicros = beatData.durationMs * 1000;
-        seg['target_timerange'] = {
-          "start": currentTimelineStartMicros,
-          "duration": finalSegDurationMicros,
-        };
-        if (seg['source_timerange'] != null) {
-          seg['source_timerange']['duration'] = finalSegDurationMicros;
-        }
-        currentTimelineStartMicros += finalSegDurationMicros;
-      } else {
-        finalSegDurationMicros = seg['target_timerange']?['duration'] ?? (beatData.durationMs * 1000);
+  Future<void> _requestStoragePermissions() async {
+    if (Platform.isAndroid) {
+      if (await Permission.manageExternalStorage.isDenied) {
+        await Permission.manageExternalStorage.request();
       }
-
-      seg['common_keyframes'] = _rescaleKeyframesToSegment(beatData.keyframes, finalSegDurationMicros);
-      allEffects.addAll(beatData.detectedEffects);
-      injectedCount++;
-    }
-
-    if (syncBeatDuration && currentTimelineStartMicros > 0) {
-      draftData['duration'] = currentTimelineStartMicros;
-    }
-
-    final hasAudio = tracks.any((t) => t['type'] == 'audio' && (t['segments'] as List?)?.isNotEmpty == true);
-
-    return {
-      "updatedJson": jsonEncode(draftData),
-      "clipsInjected": injectedCount,
-      "totalPhotosInCapCut": segments.length,
-      "effectsList": allEffects.toList(),
-      "hasAudio": hasAudio,
-    };
-  }
-
-  static void _injectProceduralShakeKeyframes(
-      Map<String, List<Map<String, dynamic>>> grouped, int durationMicros) {
-    const int steps = 6;
-    final rng = Random(42);
-    for (int s = 0; s <= steps; s++) {
-      final t = ((s / steps) * durationMicros).round();
-      final decay = 1.0 - (s / steps);
-      final offsetX = (s == steps) ? 0.0 : ((s % 2 == 0 ? 1 : -1) * 0.035 * decay);
-      final offsetY = (s == steps) ? 0.0 : ((rng.nextBool() ? 1 : -1) * 0.025 * decay);
-      final rot = (s == steps) ? 0.0 : ((s % 2 == 0 ? -1 : 1) * 2.5 * decay);
-
-      grouped["KFTypePositionX"]!.add(_createKeyframePoint(t, offsetX, _defaultBezier()));
-      grouped["KFTypePositionY"]!.add(_createKeyframePoint(t, offsetY, _defaultBezier()));
-      grouped["KFTypeRotation"]!.add(_createKeyframePoint(t, rot, _defaultBezier()));
-    }
-  }
-
-  static void _injectProceduralFlashKeyframes(
-      Map<String, List<Map<String, dynamic>>> grouped, int durationMicros) {
-    grouped["KFTypeAlpha"]!.addAll([
-      _createKeyframePoint(0, 0.35, _defaultBezier()),
-      _createKeyframePoint((durationMicros * 0.25).round(), 1.0, _defaultBezier()),
-    ]);
-  }
-
-  static List<Map<String, dynamic>> _rescaleKeyframesToSegment(
-      List<Map<String, dynamic>> originalGroups, int targetDurationMicros) {
-    int maxTime = 1;
-    for (var grp in originalGroups) {
-      for (var pt in (grp['keyframe_list'] as List)) {
-        final t = pt['time_offset'] as int;
-        if (t > maxTime) maxTime = t;
+      if (await Permission.storage.isDenied) {
+        await Permission.storage.request();
       }
     }
+  }
 
-    List<Map<String, dynamic>> clonedGroups = [];
-    for (var grp in originalGroups) {
-      List<Map<String, dynamic>> newPoints = [];
-      for (var pt in (grp['keyframe_list'] as List)) {
-        final origT = pt['time_offset'] as int;
-        final mappedT = ((origT / maxTime) * targetDurationMicros).round();
-        newPoints.add({
-          "id": "kf_${mappedT}_${pt['id']}",
-          "time_offset": mappedT,
-          "values": List.from(pt['values']),
-          "curveType": pt['curveType'],
-          "left_control": Map.from(pt['left_control']),
-          "right_control": Map.from(pt['right_control']),
+  /// Tombol 1: Pilih File Preset XML AM
+  Future<void> _pickXmlFile() async {
+    await _requestStoragePermissions();
+    try {
+      FilePickerResult? result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['xml'],
+      );
+
+      if (result != null && result.files.single.path != null) {
+        setState(() {
+          _selectedXmlPath = result.files.single.path!;
+          _selectedXmlName = result.files.single.name;
+          _status = "XML terpilih! Klik tombol Simpan di bawah untuk membuat ZIP proyek CapCut.";
+          _reportText = null;
         });
       }
-      clonedGroups.add({
-        "id": "${grp['id']}_$targetDurationMicros",
-        "property_type": grp['property_type'],
-        "keyframe_list": newPoints,
-      });
+    } catch (e) {
+      setState(() => _status = "Gagal memilih XML: $e");
     }
-    return clonedGroups;
   }
 
-  static Map<String, dynamic> _parseBezierCurve(String easingAttr) {
-    if (easingAttr.startsWith('cubicBezier')) {
-      final nums = easingAttr
-          .replaceAll('cubicBezier', '')
-          .trim()
-          .split(RegExp(r'\s+'))
-          .map((e) => double.tryParse(e))
-          .whereType<double>()
-          .toList();
+  /// Tombol 2: Langsung Suntik ke Template Proyek CapCut Bawaan & Simpan sebagai ZIP
+  Future<void> _convertAndSaveProjectZip() async {
+    if (_selectedXmlPath == null) return;
+    setState(() {
+      _isProcessing = true;
+      _status = "Menyuntikkan JJ XML ke proyek CapCut & mengemas ZIP...";
+    });
 
-      if (nums.length >= 4) {
-        return {
-          "curveType": "Bezier",
-          "left_control": {"x": nums[0], "y": nums[1]},
-          "right_control": {"x": nums[2], "y": nums[3]},
-        };
+    try {
+      await _requestStoragePermissions();
+
+      // Ambil template proyek CapCut lengkap yang tertanam di dalam aplikasi
+      final byteData = await rootBundle.load('assets/base_project.zip');
+      final templateZipBytes = byteData.buffer.asUint8List();
+
+      final xmlContent = await File(_selectedXmlPath!).readAsString();
+
+      final result = SujTranslatorEngine.buildInjectedProjectZip(
+        templateZipBytes: templateZipBytes,
+        xmlContent: xmlContent,
+        xmlName: _selectedXmlName ?? 'preset_jj.xml',
+        syncBeatDuration: _syncBeatDuration,
+        loopPatternToAllPhotos: _loopPatternToAllPhotos,
+      );
+
+      // Simpan langsung ke folder Download/SUJ-TRANSLATOR (tanpa dialog pilih folder)
+      Directory saveDir;
+      if (Platform.isAndroid) {
+        saveDir = Directory('/storage/emulated/0/Download/SUJ-TRANSLATOR');
+        if (!await saveDir.exists()) {
+          await saveDir.create(recursive: true);
+        }
+      } else {
+        saveDir = await getApplicationDocumentsDirectory();
       }
+
+      final cleanName = (_selectedXmlName ?? 'JJ_XML')
+          .replaceAll('.xml', '')
+          .replaceAll('.XML', '')
+          .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+      final outZipName = "CapCut_${cleanName}.zip";
+      final outFile = File('${saveDir.path}/$outZipName');
+      await outFile.writeAsBytes(result['zipBytes']);
+
+      final effects = (result['effectsList'] as List<String>);
+      final effectStr = effects.isEmpty ? "Keyframe Bezier Murni" : effects.join(", ");
+
+      setState(() {
+        _status = "BERHASIL! File ZIP Proyek CapCut Telah Disimpan.";
+        _reportText = """
+• Nama Proyek di CapCut: ${result['projectTitle']}
+• Lokasi File ZIP:
+  Download/SUJ-TRANSLATOR/$outZipName
+• File Internal Tersuntik: ${result['updatedFilesCount']} file (draft_content.json + Timelines + template-2.tmp)
+• Pola Beat XML Terbaca: ${result['xmlBeatsCount']} beat
+• Efek JJ Diterjemahkan: $effectStr
+
+Cara Pakai:
+Ekstrak $outZipName di ZArchiver, lalu salin folder proyeknya ke Android/data/com.lemon.lvoverseas/files/new_drafts/
+""";
+      });
+    } catch (e) {
+      setState(() {
+        _status = "Gagal Menyimpan Proyek:\n$e";
+        _reportText = null;
+      });
+    } finally {
+      setState(() => _isProcessing = false);
     }
-    return _defaultBezier();
   }
 
-  static Map<String, dynamic> _defaultBezier() {
-    return {
-      "curveType": "Bezier",
-      "left_control": {"x": 0.25, "y": 0.1},
-      "right_control": {"x": 0.25, "y": 1.0},
-    };
-  }
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text(
+          'SUJ-TRANSLATOR',
+          style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1.5),
+        ),
+        centerTitle: true,
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(22.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Icon(Icons.auto_awesome_motion_rounded, size: 78, color: Colors.cyanAccent),
+            const SizedBox(height: 10),
+            const Text(
+              "Konverter Preset XML AM ➔ ZIP Proyek CapCut",
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Colors.white70),
+            ),
+            const SizedBox(height: 26),
 
-  static Map<String, dynamic> _createKeyframePoint(
-      int timeMicros, double value, Map<String, dynamic> bezierData) {
-    return {
-      "id": "kf_${timeMicros}_${value.toStringAsFixed(3)}",
-      "time_offset": timeMicros,
-      "values": [value],
-      "curveType": bezierData["curveType"],
-      "left_control": bezierData["left_control"],
-      "right_control": bezierData["right_control"],
-    };
+            // Tombol 1: Pilih XML
+            ElevatedButton.icon(
+              onPressed: _isProcessing ? null : _pickXmlFile,
+              icon: const Icon(Icons.code_rounded),
+              label: Text(
+                _selectedXmlName == null
+                    ? '1. Pilih File Preset XML JJ'
+                    : 'XML: $_selectedXmlName',
+                overflow: TextOverflow.ellipsis,
+              ),
+              style: ElevatedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+                backgroundColor: Colors.cyan.shade800,
+                foregroundColor: Colors.white,
+                textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+              ),
+            ),
+
+            const SizedBox(height: 14),
+
+            SwitchListTile(
+              title: const Text(
+                "Ikuti ketukan beat XML AM",
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              subtitle: const Text(
+                "Menyesuaikan durasi potongan klip sesuai ketukan beat XML",
+                style: TextStyle(fontSize: 12, color: Colors.white60),
+              ),
+              value: _syncBeatDuration,
+              activeColor: Colors.cyanAccent,
+              onChanged: (val) => setState(() => _syncBeatDuration = val),
+            ),
+
+            SwitchListTile(
+              title: const Text(
+                "Ulangi gerakan JJ ke semua klip",
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              subtitle: const Text(
+                "Mengisi seluruh klip di dalam proyek hingga akhir",
+                style: TextStyle(fontSize: 12, color: Colors.white60),
+              ),
+              value: _loopPatternToAllPhotos,
+              activeColor: Colors.cyanAccent,
+              onChanged: (val) => setState(() => _loopPatternToAllPhotos = val),
+            ),
+
+            const SizedBox(height: 20),
+
+            // Tombol 2: Simpan ZIP Proyek Hasil Konversi (Langsung Simpan)
+            ElevatedButton.icon(
+              onPressed: (_selectedXmlPath == null || _isProcessing) ? null : _convertAndSaveProjectZip,
+              icon: const Icon(Icons.save_alt_rounded),
+              label: const Text('2. Simpan Proyek CapCut (.ZIP)'),
+              style: ElevatedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+                backgroundColor: Colors.tealAccent.shade700,
+                foregroundColor: Colors.black,
+                textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+
+            const SizedBox(height: 22),
+            if (_isProcessing) const Center(child: CircularProgressIndicator()),
+            Text(
+              _status,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            ),
+
+            if (_reportText != null) ...[
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.black26,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.cyanAccent.withOpacity(0.5)),
+                ),
+                child: SelectableText(
+                  _reportText!,
+                  style: const TextStyle(color: Colors.amberAccent, fontSize: 13, height: 1.4),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 }
