@@ -31,12 +31,10 @@ class TranslatorHomePage extends StatefulWidget {
 
 class _TranslatorHomePageState extends State<TranslatorHomePage> {
   final TextEditingController _projectNameController = TextEditingController();
-  String _status = "Lengkapi XML AM, Foto-foto, & Audio JJ, lalu tekan Simpan.";
+  String _status = "Pilih file XML AM untuk memindai seluruh struktur foto, audio, beat, efek & keyframe.";
   String? _selectedXmlPath;
   String? _selectedXmlName;
-  List<String> _selectedPhotoPaths = [];
-  String? _selectedAudioPath;
-  String? _selectedAudioName;
+  String? _previewScanInfo;
   String? _reportText;
   bool _isProcessing = false;
 
@@ -54,8 +52,8 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
     }
   }
 
-  /// 1. Pilih File Preset XML AM
-  Future<void> _pickXmlFile() async {
+  /// 1. Pilih File XML AM & Langsung Pindai Jumlah Foto, Audio, & Beat di Dalamnya
+  Future<void> _pickAndScanXmlFile() async {
     await _requestStoragePermissions();
     try {
       FilePickerResult? result = await FilePicker.platform.pickFiles(
@@ -64,68 +62,41 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
       );
 
       if (result != null && result.files.single.path != null) {
+        final filePath = result.files.single.path!;
         final fileName = result.files.single.name;
+        final xmlContent = await File(filePath).readAsString();
+
+        // Pindai struktur XML secara otomatis
+        final scan = SujTranslatorEngine.deepScanAmXml(xmlContent);
+        final photos = (scan['photoSlots'] as List).length;
+        final audios = (scan['audioTracks'] as List).length;
+        final beats = (scan['beatMarkersMs'] as List).length;
+
         final autoTitle = "JJ ${fileName.replaceAll('.xml', '').replaceAll('.XML', '')}";
+
         setState(() {
-          _selectedXmlPath = result.files.single.path!;
+          _selectedXmlPath = filePath;
           _selectedXmlName = fileName;
           if (_projectNameController.text.trim().isEmpty) {
             _projectNameController.text = autoTitle;
           }
-          _status = "XML terpilih. Sekarang pilih foto-foto dari galeri Anda.";
+          _previewScanInfo =
+              "Struktur Terbaca: $photos Slot Foto • $audios Track Audio • $beats Titik Beat";
+          _status = "XML berhasil dipindai! Beri nama proyek lalu klik Simpan.";
           _reportText = null;
         });
       }
     } catch (e) {
-      setState(() => _status = "Gagal memilih XML: $e");
+      setState(() {
+        _status = "Gagal membaca XML:\n$e";
+        _previewScanInfo = null;
+      });
     }
   }
 
-  /// 2. Pilih Banyak Foto Sekaligus dari Galeri
-  Future<void> _pickPhotos() async {
-    await _requestStoragePermissions();
-    try {
-      FilePickerResult? result = await FilePicker.platform.pickFiles(
-        type: FileType.image,
-        allowMultiple: true,
-      );
-
-      if (result != null && result.paths.isNotEmpty) {
-        setState(() {
-          _selectedPhotoPaths = result.paths.whereType<String>().toList();
-          _status = "${_selectedPhotoPaths.length} foto siap dimasukkan ke proyek!";
-          _reportText = null;
-        });
-      }
-    } catch (e) {
-      setState(() => _status = "Gagal memilih foto: $e");
-    }
-  }
-
-  /// 3. Pilih Lagu / Audio JJ (MP3/M4A/WAV)
-  Future<void> _pickAudio() async {
-    await _requestStoragePermissions();
-    try {
-      FilePickerResult? result = await FilePicker.platform.pickFiles(
-        type: FileType.audio,
-      );
-
-      if (result != null && result.files.single.path != null) {
-        setState(() {
-          _selectedAudioPath = result.files.single.path!;
-          _selectedAudioName = result.files.single.name;
-          _status = "Audio JJ terpasang! Klik Simpan untuk membungkus proyek CapCut.";
-          _reportText = null;
-        });
-      }
-    } catch (e) {
-      setState(() => _status = "Gagal memilih audio: $e");
-    }
-  }
-
-  /// 4. Bangun Proyek CapCut Lengkap + Buka Dialog Save As Android
-  Future<void> _buildAndSaveProject() async {
-    if (_selectedXmlPath == null || _selectedPhotoPaths.isEmpty) return;
+  /// 2. Konversi Seluruh Struktur XML Menjadi Proyek CapCut Lengkap (.ZIP) & Simpan via Dialog Android
+  Future<void> _convertAndSaveProject() async {
+    if (_selectedXmlPath == null) return;
 
     final customName = _projectNameController.text.trim().isEmpty
         ? "Proyek_JJ_${DateTime.now().millisecondsSinceEpoch ~/ 1000}"
@@ -133,25 +104,23 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
 
     setState(() {
       _isProcessing = true;
-      _status = "Membungkus foto, audio, beat, efek & keyframe JJ ke proyek CapCut...";
+      _status = "Mengonversi struktur foto, audio, beat, efek & keyframe ke proyek CapCut...";
     });
 
     try {
       final xmlContent = await File(_selectedXmlPath!).readAsString();
 
-      final result = await SujTranslatorEngine.buildFullCapCutProjectZip(
+      final result = await SujTranslatorEngine.convertXmlToCompleteProjectZip(
         xmlContent: xmlContent,
         customProjectName: customName,
-        photoPaths: _selectedPhotoPaths,
-        audioPath: _selectedAudioPath,
       );
 
       final folderName = result['folderName'] as String;
       final defaultZipName = "$folderName.zip";
 
-      // Munculkan dialog Save As bawaan Android (bisa simpan ke Documents, Download, dll.)
+      // Munculkan jendela Save As bawaan Android
       String? outputFilePath = await FilePicker.platform.saveFile(
-        dialogTitle: 'Simpan Proyek CapCut Lengkap (.zip)',
+        dialogTitle: 'Simpan File Proyek CapCut (.zip)',
         fileName: defaultZipName,
         type: FileType.custom,
         allowedExtensions: ['zip'],
@@ -173,30 +142,26 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
 
       final effects = (result['effectsList'] as List<String>);
       final effectStr = effects.isEmpty ? "Keyframe Bezier Murni" : effects.join(", ");
-      final audioStatus = (result['hasAudio'] as bool)
-          ? "Terpasang ($_selectedAudioName)"
-          : "Tidak memakai audio eksternal";
 
       setState(() {
-        _status = "SUKSES! File ZIP Proyek CapCut Lengkap Tersimpan.";
+        _status = "SUKSES! Proyek CapCut Lengkap Telah Disimpan.";
         _reportText = """
-• Nama Proyek di CapCut: ${result['projectName']}
+• Nama Proyek CapCut: ${result['projectName']}
 • File ZIP Disimpan: $defaultZipName
-• Isi Media: ${result['photosCount']} Foto asli dibungkus ke folder video/
-• Track Audio: $audioStatus
-• Potongan Beat & Keyframe: ${result['beatsCount']} beat (${result['durationSec']} detik)
-• Efek CapCut Terpasang: $effectStr
+• Struktur Foto Terbaca: ${result['xmlPhotosCount']} slot foto (${result['embeddedPhotosCount']} file lokal terbungkus)
+• Struktur Audio & Beat: ${result['xmlAudiosCount']} track audio, ${result['beatMarkersCount']} titik beat (${result['durationSec']} detik)
+• Efek JJ Terpasang: $effectStr
 
 Cara Memasang di ZArchiver:
 1. Ekstrak $defaultZipName di folder tempat Anda menyimpannya (misal Documents).
 2. Pindahkan folder '$folderName' ke:
    Android/data/com.lemon.lvoverseas/files/new_drafts/
-3. Buka CapCut—proyek '${result['projectName']}' langsung siap diputar & diekspor!
+3. Buka CapCut—proyek '${result['projectName']}' langsung siap digunakan!
 """;
       });
     } catch (e) {
       setState(() {
-        _status = "Gagal Membangun Proyek:\n$e";
+        _status = "Gagal Konversi:\n$e";
         _reportText = null;
       });
     } finally {
@@ -206,8 +171,6 @@ Cara Memasang di ZArchiver:
 
   @override
   Widget build(BuildContext context) {
-    final isReady = _selectedXmlPath != null && _selectedPhotoPaths.isNotEmpty;
-
     return Scaffold(
       appBar: AppBar(
         title: const Text(
@@ -217,22 +180,22 @@ Cara Memasang di ZArchiver:
         centerTitle: true,
       ),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.all(20.0),
+        padding: const EdgeInsets.all(22.0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Icon(Icons.movie_creation_rounded, size: 70, color: Colors.cyanAccent),
-            const SizedBox(height: 6),
+            const Icon(Icons.auto_fix_high_rounded, size: 76, color: Colors.cyanAccent),
+            const SizedBox(height: 8),
             const Text(
-              "XML AM (Foto + Audio + Beat + Efek + Keyframe) ➔ Proyek CapCut",
+              "Auto-Scan XML AM (Foto + Audio + Beat + Efek + Keyframe) ➔ CapCut",
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white70),
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 24),
 
-            // 1. Pilih XML AM
+            // 1. Pilih & Pindai XML AM
             ElevatedButton.icon(
-              onPressed: _isProcessing ? null : _pickXmlFile,
+              onPressed: _isProcessing ? null : _pickAndScanXmlFile,
               icon: const Icon(Icons.code_rounded),
               label: Text(
                 _selectedXmlName == null
@@ -241,59 +204,40 @@ Cara Memasang di ZArchiver:
                 overflow: TextOverflow.ellipsis,
               ),
               style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
                 backgroundColor: Colors.cyan.shade800,
                 foregroundColor: Colors.white,
-                textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+                textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
               ),
             ),
 
-            const SizedBox(height: 10),
-
-            // 2. Pilih Foto-foto Galeri
-            ElevatedButton.icon(
-              onPressed: _isProcessing ? null : _pickPhotos,
-              icon: const Icon(Icons.photo_library_rounded),
-              label: Text(
-                _selectedPhotoPaths.isEmpty
-                    ? '2. Pilih Foto-Foto dari Galeri (Bisa Banyak)'
-                    : 'Foto Terpilih: ${_selectedPhotoPaths.length} Foto',
+            if (_previewScanInfo != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+                decoration: BoxDecoration(
+                  color: Colors.cyanAccent.withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  _previewScanInfo!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.cyanAccent,
+                    fontSize: 13,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
               ),
-              style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-                backgroundColor: Colors.indigo.shade700,
-                foregroundColor: Colors.white,
-                textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-              ),
-            ),
+            ],
 
-            const SizedBox(height: 10),
+            const SizedBox(height: 16),
 
-            // 3. Pilih Lagu / Audio JJ
-            ElevatedButton.icon(
-              onPressed: _isProcessing ? null : _pickAudio,
-              icon: const Icon(Icons.music_note_rounded),
-              label: Text(
-                _selectedAudioName == null
-                    ? '3. Pilih Lagu / Audio JJ (Opsional)'
-                    : 'Audio: $_selectedAudioName',
-                overflow: TextOverflow.ellipsis,
-              ),
-              style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-                backgroundColor: Colors.deepPurple.shade700,
-                foregroundColor: Colors.white,
-                textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-              ),
-            ),
-
-            const SizedBox(height: 14),
-
-            // 4. Nama Proyek Custom
+            // 2. Ketik Nama Proyek Sendiri
             TextField(
               controller: _projectNameController,
               decoration: InputDecoration(
-                labelText: '4. Nama Proyek CapCut Anda',
+                labelText: '2. Nama Proyek CapCut Anda',
                 hintText: 'Contoh: JJ Viral Jedag Jedug',
                 prefixIcon: const Icon(Icons.edit_rounded, color: Colors.cyanAccent),
                 border: OutlineInputBorder(
@@ -304,13 +248,13 @@ Cara Memasang di ZArchiver:
               ),
             ),
 
-            const SizedBox(height: 18),
+            const SizedBox(height: 20),
 
-            // 5. Tombol Simpan (Save As Dialog Android)
+            // 3. Simpan Proyek Lengkap (.ZIP)
             ElevatedButton.icon(
-              onPressed: (!isReady || _isProcessing) ? null : _buildAndSaveProject,
+              onPressed: (_selectedXmlPath == null || _isProcessing) ? null : _convertAndSaveProject,
               icon: const Icon(Icons.save_rounded),
-              label: const Text('5. Simpan Proyek CapCut (.ZIP)'),
+              label: const Text('3. Simpan Proyek CapCut (.ZIP)'),
               style: ElevatedButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
                 backgroundColor: Colors.tealAccent.shade700,
@@ -319,16 +263,16 @@ Cara Memasang di ZArchiver:
               ),
             ),
 
-            const SizedBox(height: 18),
+            const SizedBox(height: 22),
             if (_isProcessing) const Center(child: CircularProgressIndicator()),
             Text(
               _status,
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold),
             ),
 
             if (_reportText != null) ...[
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
