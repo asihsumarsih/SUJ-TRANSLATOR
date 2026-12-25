@@ -1,7 +1,7 @@
 name: suj_translator
-description: SUJ-TRANSLATOR - Konverter Preset XML AM ke ZIP Proyek CapCut Lengkap.
+description: SUJ-TRANSLATOR - Konverter Preset XML AM ke Proyek CapCut Lengkap.
 publish_to: 'none'
-version: 5.0.0+6
+version: 6.0.0+7
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -22,5 +22,3 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-  assets:
-    - assets/base_project.zip
