@@ -1,7 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'converter.dart';
 
@@ -31,10 +30,12 @@ class TranslatorHomePage extends StatefulWidget {
 }
 
 class _TranslatorHomePageState extends State<TranslatorHomePage> {
-  String _status = "1. Pilih file XML AM terlebih dahulu.";
+  String _status = "Masukkan semua foto & lagu di CapCut dulu, lalu pilih preset XML JJ di sini.";
   String? _selectedXmlPath;
   String? _selectedXmlName;
-  String? _savedInfoPath;
+  String? _reportText;
+  bool _syncBeatDuration = true;
+  bool _loopPatternToAllPhotos = true;
   bool _isProcessing = false;
 
   Future<void> _requestStoragePermissions() async {
@@ -48,7 +49,6 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
     }
   }
 
-  /// Langkah 1: Pilih File XML AM
   Future<void> _pickXmlFile() async {
     await _requestStoragePermissions();
     try {
@@ -61,70 +61,29 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
         setState(() {
           _selectedXmlPath = result.files.single.path!;
           _selectedXmlName = result.files.single.name;
-          _status = "XML siap! Pilih metode ekspor atau timpa langsung ke CapCut.";
-          _savedInfoPath = null;
+          _status = "Preset XML siap! Klik tombol Langkah 2 untuk menyuntik ke proyek CapCut.";
+          _reportText = null;
         });
       }
     } catch (e) {
-      setState(() {
-        _status = "Gagal memilih XML: $e";
-      });
+      setState(() => _status = "Gagal memilih XML: $e");
     }
   }
 
-  /// Opsi A: Simpan ke Folder Download Publik
-  Future<void> _exportToDownload() async {
-    if (_selectedXmlPath == null) return;
-    setState(() => _isProcessing = true);
-
-    try {
-      await _requestStoragePermissions();
-      final xmlContent = await File(_selectedXmlPath!).readAsString();
-      final capcutJson = SujTranslatorEngine.translateXmlToStandaloneJson(xmlContent);
-
-      Directory targetDir;
-      if (Platform.isAndroid) {
-        targetDir = Directory('/storage/emulated/0/Download/SUJ-TRANSLATOR');
-        if (!await targetDir.exists()) {
-          await targetDir.create(recursive: true);
-        }
-      } else {
-        targetDir = await getApplicationDocumentsDirectory();
-      }
-
-      final fileName = "draft_content_${DateTime.now().millisecondsSinceEpoch ~/ 1000}.json";
-      final outputFile = File('${targetDir.path}/$fileName');
-      await outputFile.writeAsString(capcutJson);
-
-      setState(() {
-        _status = "Berhasil disimpan ke folder Download!";
-        _savedInfoPath = outputFile.path;
-      });
-    } catch (e) {
-      setState(() {
-        _status = "Gagal ekspor: $e";
-      });
-    } finally {
-      setState(() => _isProcessing = false);
-    }
-  }
-
-  /// Opsi B: Suntikkan Langsung ke Folder Draf Proyek CapCut
-  Future<void> _injectDirectToCapCut() async {
+  Future<void> _injectToCapCutFolder() async {
     if (_selectedXmlPath == null) return;
     setState(() => _isProcessing = true);
 
     try {
       await _requestStoragePermissions();
 
-      // Buka pemilih folder untuk menuju direktori proyek CapCut
       String? selectedDirectory = await FilePicker.platform.getDirectoryPath(
-        dialogTitle: 'Pilih Folder Proyek CapCut (yang berisi draft_content.json)',
+        dialogTitle: 'Pilih Folder Proyek CapCut (di dalam new_drafts)',
       );
 
       if (selectedDirectory == null) {
         setState(() {
-          _status = "Pemilihan folder CapCut dibatalkan.";
+          _status = "Pemilihan folder dibatalkan.";
           _isProcessing = false;
         });
         return;
@@ -133,32 +92,50 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
       final draftFile = File('$selectedDirectory/draft_content.json');
       if (!await draftFile.exists()) {
         throw Exception(
-          "File draft_content.json tidak ditemukan di folder ini!\nPastikan Anda memilih folder proyek di dalam new_drafts.",
+          "File draft_content.json tidak ditemukan di folder ini!\nPastikan Anda memilih folder kode proyek di dalam Android/data/com.lemon.lvoverseas/files/new_drafts/",
         );
       }
 
-      // Buat cadangan otomatis sebelum menimpa
-      final backupFile = File('$selectedDirectory/draft_content.json.bak');
-      await draftFile.copy(backupFile.path);
+      // Simpan backup otomatis sebelum menimpa
+      await draftFile.copy('$selectedDirectory/draft_content.json.bak');
 
-      // Baca XML & gabungkan ke draf CapCut yang sudah ada
       final xmlContent = await File(_selectedXmlPath!).readAsString();
-      final existingDraftContent = await draftFile.readAsString();
-      final updatedDraftJson = SujTranslatorEngine.injectIntoExistingDraft(
-        existingDraftContent,
-        xmlContent,
+      final existingDraft = await draftFile.readAsString();
+
+      final result = SujTranslatorEngine.injectCompleteJjToCapCut(
+        existingDraftJson: existingDraft,
+        xmlContent: xmlContent,
+        syncBeatDuration: _syncBeatDuration,
+        loopPatternToAllPhotos: _loopPatternToAllPhotos,
       );
 
-      // Tulis ulang draft_content.json dengan keyframe JJ baru
-      await draftFile.writeAsString(updatedDraftJson);
+      await draftFile.writeAsString(result['updatedJson'] as String);
+
+      // Simpan juga salinan di Download/SUJ-TRANSLATOR sebagai cadangan
+      final backupDir = Directory('/storage/emulated/0/Download/SUJ-TRANSLATOR');
+      if (!await backupDir.exists()) {
+        await backupDir.create(recursive: true);
+      }
+      await File('${backupDir.path}/draft_content.json').writeAsString(result['updatedJson'] as String);
+
+      final effects = (result['effectsList'] as List<String>);
+      final effectStr = effects.isEmpty ? "Keyframe Bezier Murni" : effects.join(", ");
+      final audioStr = (result['hasAudio'] as bool) ? "Aman & Terpasang" : "Belum ada track audio";
 
       setState(() {
-        _status = "SUKSES! Keyframe JJ telah disuntikkan ke proyek CapCut.";
-        _savedInfoPath = "Target: ${draftFile.path}\n(Cadangan tersimpan sebagai draft_content.json.bak)";
+        _status = "SUKSES! Preset JJ XML berhasil disuntikkan ke CapCut.";
+        _reportText = """
+• Foto Terisi JJ: ${result['clipsInjected']} dari ${result['totalPhotosInCapCut']} foto
+• Pola Beat XML Terbaca: ${result['xmlBeatsCount']} beat
+• Efek JJ Diterjemahkan: $effectStr
+• Track Audio/Lagu: $audioStr
+• Cadangan File: Download/SUJ-TRANSLATOR/draft_content.json
+""";
       });
     } catch (e) {
       setState(() {
-        _status = "Gagal Inject ke CapCut:\n$e";
+        _status = "Gagal Suntik JJ:\n$e";
+        _reportText = null;
       });
     } finally {
       setState(() => _isProcessing = false);
@@ -176,27 +153,27 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
         centerTitle: true,
       ),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.all(24.0),
+        padding: const EdgeInsets.all(22.0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Icon(Icons.auto_fix_high_rounded, size: 76, color: Colors.cyanAccent),
-            const SizedBox(height: 12),
+            const Icon(Icons.graphic_eq_rounded, size: 74, color: Colors.cyanAccent),
+            const SizedBox(height: 8),
             const Text(
-              "AM XML (Bezier JJ) ➔ CapCut Direct Injector",
+              "AM XML JJ (Beat + Semua Foto + Efek + Audio) ➔ CapCut",
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Colors.white70),
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white70),
             ),
-            const SizedBox(height: 28),
+            const SizedBox(height: 22),
 
-            // Tombol Langkah 1
+            // Tombol 1: Pilih XML
             ElevatedButton.icon(
               onPressed: _isProcessing ? null : _pickXmlFile,
-              icon: const Icon(Icons.upload_file_rounded),
+              icon: const Icon(Icons.code_rounded),
               label: Text(
                 _selectedXmlName == null
-                    ? '1. Pilih File Preset XML AM'
-                    : 'XML Terpilih: $_selectedXmlName',
+                    ? '1. Pilih Preset XML JJ (Alight Motion)'
+                    : 'XML: $_selectedXmlName',
                 overflow: TextOverflow.ellipsis,
               ),
               style: ElevatedButton.styleFrom(
@@ -207,13 +184,45 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
               ),
             ),
 
+            const SizedBox(height: 12),
+
+            // Sakelar 1: Sinkronisasi Durasi Beat XML
+            SwitchListTile(
+              title: const Text(
+                "Ikuti ketukan beat XML AM",
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              subtitle: const Text(
+                "Otomatis mengatur panjang durasi tiap foto sesuai beat XML",
+                style: TextStyle(fontSize: 12, color: Colors.white60),
+              ),
+              value: _syncBeatDuration,
+              activeColor: Colors.cyanAccent,
+              onChanged: (val) => setState(() => _syncBeatDuration = val),
+            ),
+
+            // Sakelar 2: Ulangi Pola ke Semua Foto
+            SwitchListTile(
+              title: const Text(
+                "Suntik ke semua foto (Loop pola)",
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              subtitle: const Text(
+                "Mengisi seluruh foto di timeline hingga akhir lagu",
+                style: TextStyle(fontSize: 12, color: Colors.white60),
+              ),
+              value: _loopPatternToAllPhotos,
+              activeColor: Colors.cyanAccent,
+              onChanged: (val) => setState(() => _loopPatternToAllPhotos = val),
+            ),
+
             const SizedBox(height: 16),
 
-            // Tombol Langkah 2A (Direct Inject ke CapCut)
+            // Tombol 2: Suntik ke Proyek CapCut
             ElevatedButton.icon(
-              onPressed: (_selectedXmlPath == null || _isProcessing) ? null : _injectDirectToCapCut,
+              onPressed: (_selectedXmlPath == null || _isProcessing) ? null : _injectToCapCutFolder,
               icon: const Icon(Icons.bolt_rounded),
-              label: const Text('2A. Suntikkan Langsung ke Draf CapCut'),
+              label: const Text('2. Suntik JJ ke Folder Proyek CapCut'),
               style: ElevatedButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
                 backgroundColor: Colors.tealAccent.shade700,
@@ -222,29 +231,16 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
               ),
             ),
 
-            const SizedBox(height: 12),
-
-            // Tombol Langkah 2B (Simpan ke Download)
-            OutlinedButton.icon(
-              onPressed: (_selectedXmlPath == null || _isProcessing) ? null : _exportToDownload,
-              icon: const Icon(Icons.download_rounded),
-              label: const Text('2B. Simpan JSON ke Folder Download'),
-              style: OutlinedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-              ),
-            ),
-
-            const SizedBox(height: 24),
+            const SizedBox(height: 20),
             if (_isProcessing) const Center(child: CircularProgressIndicator()),
-            const SizedBox(height: 12),
             Text(
               _status,
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
             ),
 
-            if (_savedInfoPath != null) ...[
-              const SizedBox(height: 16),
+            if (_reportText != null) ...[
+              const SizedBox(height: 14),
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
@@ -253,19 +249,11 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
                   border: Border.all(color: Colors.cyanAccent.withOpacity(0.5)),
                 ),
                 child: SelectableText(
-                  _savedInfoPath!,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
+                  _reportText!,
+                  style: const TextStyle(color: Colors.amberAccent, fontSize: 13, height: 1.4),
                 ),
               ),
             ],
-
-            const SizedBox(height: 24),
-            const Text(
-              "Catatan Android 11+: Jika sistem memblokir akses folder Android/data, berikan izin 'Akses Semua File' untuk SUJ-TRANSLATOR di Pengaturan HP.",
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.white54, fontSize: 11),
-            ),
           ],
         ),
       ),
