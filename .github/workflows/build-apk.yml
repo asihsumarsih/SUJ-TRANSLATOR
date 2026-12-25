@@ -32,7 +32,6 @@ jobs:
           python3 -c '
           import glob, re
 
-          # 1. Ubah nama aplikasi di HP menjadi SUJ-TRANSLATOR & tambah izin penyimpanan
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r") as f:
               manifest = f.read()
@@ -46,16 +45,15 @@ jobs:
           with open(manifest_path, "w") as f:
               f.write(manifest)
 
-          # 2. Paksa compileSdk 34, minSdk 21, dan targetSdk 34
           for path in glob.glob("android/app/build.gradle*", recursive=True):
               with open(path, "r") as f:
                   gradle = f.read()
-              gradle = gradle.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 34")
-              gradle = gradle.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 34")
+              gradle = gradle.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 35")
+              gradle = gradle.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 35")
               gradle = gradle.replace("minSdk = flutter.minSdkVersion", "minSdk = 21")
               gradle = gradle.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 21")
-              gradle = gradle.replace("targetSdk = flutter.targetSdkVersion", "targetSdk = 34")
-              gradle = gradle.replace("targetSdkVersion flutter.targetSdkVersion", "targetSdkVersion 34")
+              gradle = gradle.replace("targetSdk = flutter.targetSdkVersion", "targetSdk = 35")
+              gradle = gradle.replace("targetSdkVersion flutter.targetSdkVersion", "targetSdkVersion 35")
               with open(path, "w") as f:
                   f.write(gradle)
           '
