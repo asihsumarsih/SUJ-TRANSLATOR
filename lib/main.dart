@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'converter.dart';
 
@@ -30,9 +31,11 @@ class TranslatorHomePage extends StatefulWidget {
 }
 
 class _TranslatorHomePageState extends State<TranslatorHomePage> {
-  String _status = "Masukkan semua foto & lagu di CapCut dulu, lalu pilih preset XML JJ di sini.";
+  String _status = "Pilih file XML JJ dan file ZIP proyek CapCut Anda.";
   String? _selectedXmlPath;
   String? _selectedXmlName;
+  String? _selectedZipPath;
+  String? _selectedZipName;
   String? _reportText;
   bool _syncBeatDuration = true;
   bool _loopPatternToAllPhotos = true;
@@ -49,6 +52,7 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
     }
   }
 
+  /// Langkah 1: Pilih File Preset XML AM
   Future<void> _pickXmlFile() async {
     await _requestStoragePermissions();
     try {
@@ -61,7 +65,7 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
         setState(() {
           _selectedXmlPath = result.files.single.path!;
           _selectedXmlName = result.files.single.name;
-          _status = "Preset XML siap! Klik tombol Langkah 2 untuk menyuntik ke proyek CapCut.";
+          _status = "XML siap! Sekarang pilih file ZIP proyek CapCut Anda.";
           _reportText = null;
         });
       }
@@ -70,71 +74,83 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
     }
   }
 
-  Future<void> _injectToCapCutFolder() async {
-    if (_selectedXmlPath == null) return;
-    setState(() => _isProcessing = true);
+  /// Langkah 2: Pilih File ZIP Proyek CapCut (hasil kompres dari ZArchiver)
+  Future<void> _pickZipFile() async {
+    await _requestStoragePermissions();
+    try {
+      FilePickerResult? result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['zip'],
+      );
+
+      if (result != null && result.files.single.path != null) {
+        setState(() {
+          _selectedZipPath = result.files.single.path!;
+          _selectedZipName = result.files.single.name;
+          _status = "Siap suntik! Tekan tombol Langkah 3 di bawah.";
+          _reportText = null;
+        });
+      }
+    } catch (e) {
+      setState(() => _status = "Gagal memilih ZIP: $e");
+    }
+  }
+
+  /// Langkah 3: Suntik JJ ke ZIP & Simpan ZIP Baru di Download/SUJ-TRANSLATOR
+  Future<void> _injectAndExportZip() async {
+    if (_selectedXmlPath == null || _selectedZipPath == null) return;
+    setState(() {
+      _isProcessing = true;
+      _status = "Membongkar ZIP, menyuntik JJ ke semua JSON & Timelines...";
+    });
 
     try {
       await _requestStoragePermissions();
 
-      String? selectedDirectory = await FilePicker.platform.getDirectoryPath(
-        dialogTitle: 'Pilih Folder Proyek CapCut (di dalam new_drafts)',
-      );
-
-      if (selectedDirectory == null) {
-        setState(() {
-          _status = "Pemilihan folder dibatalkan.";
-          _isProcessing = false;
-        });
-        return;
-      }
-
-      final draftFile = File('$selectedDirectory/draft_content.json');
-      if (!await draftFile.exists()) {
-        throw Exception(
-          "File draft_content.json tidak ditemukan di folder ini!\nPastikan Anda memilih folder kode proyek di dalam Android/data/com.lemon.lvoverseas/files/new_drafts/",
-        );
-      }
-
-      // Simpan backup otomatis sebelum menimpa
-      await draftFile.copy('$selectedDirectory/draft_content.json.bak');
-
       final xmlContent = await File(_selectedXmlPath!).readAsString();
-      final existingDraft = await draftFile.readAsString();
+      final zipBytes = await File(_selectedZipPath!).readAsBytes();
 
-      final result = SujTranslatorEngine.injectCompleteJjToCapCut(
-        existingDraftJson: existingDraft,
+      final result = SujTranslatorEngine.processCapCutZipBundle(
+        zipBytes: zipBytes,
         xmlContent: xmlContent,
         syncBeatDuration: _syncBeatDuration,
         loopPatternToAllPhotos: _loopPatternToAllPhotos,
       );
 
-      await draftFile.writeAsString(result['updatedJson'] as String);
-
-      // Simpan juga salinan di Download/SUJ-TRANSLATOR sebagai cadangan
-      final backupDir = Directory('/storage/emulated/0/Download/SUJ-TRANSLATOR');
-      if (!await backupDir.exists()) {
-        await backupDir.create(recursive: true);
+      Directory outDir;
+      if (Platform.isAndroid) {
+        outDir = Directory('/storage/emulated/0/Download/SUJ-TRANSLATOR');
+        if (!await outDir.exists()) {
+          await outDir.create(recursive: true);
+        }
+      } else {
+        outDir = await getApplicationDocumentsDirectory();
       }
-      await File('${backupDir.path}/draft_content.json').writeAsString(result['updatedJson'] as String);
+
+      final cleanZipBase = (_selectedZipName ?? 'proyek_capcut.zip').replaceAll('.zip', '');
+      final outFileName = "${cleanZipBase}_JJ_READY.zip";
+      final outFile = File('${outDir.path}/$outFileName');
+      await outFile.writeAsBytes(result['zipBytes']);
 
       final effects = (result['effectsList'] as List<String>);
       final effectStr = effects.isEmpty ? "Keyframe Bezier Murni" : effects.join(", ");
       final audioStr = (result['hasAudio'] as bool) ? "Aman & Terpasang" : "Belum ada track audio";
 
       setState(() {
-        _status = "SUKSES! Preset JJ XML berhasil disuntikkan ke CapCut.";
+        _status = "BERHASIL! File ZIP Proyek CapCut Siap Ekstrak.";
         _reportText = """
-• Foto Terisi JJ: ${result['clipsInjected']} dari ${result['totalPhotosInCapCut']} foto
+• Lokasi Hasil ZIP:
+  Download/SUJ-TRANSLATOR/$outFileName
+• File Internal Tersuntik: ${result['updatedFilesCount']} file (draft_content.json + Timelines + template-2.tmp)
+• Foto Terisi JJ: ${result['clipsInjected']} dari ${result['totalPhotos']} foto
 • Pola Beat XML Terbaca: ${result['xmlBeatsCount']} beat
 • Efek JJ Diterjemahkan: $effectStr
 • Track Audio/Lagu: $audioStr
-• Cadangan File: Download/SUJ-TRANSLATOR/draft_content.json
 """;
       });
     } catch (e) {
       setState(() {
-        _status = "Gagal Suntik JJ:\n$e";
+        _status = "Gagal Proses ZIP:\n$e";
         _reportText = null;
       });
     } finally {
@@ -144,6 +160,8 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final isReady = _selectedXmlPath != null && _selectedZipPath != null;
+
     return Scaffold(
       appBar: AppBar(
         title: const Text(
@@ -157,16 +175,16 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Icon(Icons.graphic_eq_rounded, size: 74, color: Colors.cyanAccent),
+            const Icon(Icons.folder_zip_rounded, size: 76, color: Colors.cyanAccent),
             const SizedBox(height: 8),
             const Text(
-              "AM XML JJ (Beat + Semua Foto + Efek + Audio) ➔ CapCut",
+              "Suntik JJ XML AM ke ZIP Proyek CapCut Lengkap",
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white70),
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Colors.white70),
             ),
             const SizedBox(height: 22),
 
-            // Tombol 1: Pilih XML
+            // Tombol 1: Pilih XML AM
             ElevatedButton.icon(
               onPressed: _isProcessing ? null : _pickXmlFile,
               icon: const Icon(Icons.code_rounded),
@@ -186,7 +204,26 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
 
             const SizedBox(height: 12),
 
-            // Sakelar 1: Sinkronisasi Durasi Beat XML
+            // Tombol 2: Pilih ZIP Proyek CapCut
+            ElevatedButton.icon(
+              onPressed: _isProcessing ? null : _pickZipFile,
+              icon: const Icon(Icons.archive_rounded),
+              label: Text(
+                _selectedZipName == null
+                    ? '2. Pilih File ZIP Proyek CapCut'
+                    : 'ZIP: $_selectedZipName',
+                overflow: TextOverflow.ellipsis,
+              ),
+              style: ElevatedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+                backgroundColor: Colors.indigo.shade700,
+                foregroundColor: Colors.white,
+                textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+              ),
+            ),
+
+            const SizedBox(height: 12),
+
             SwitchListTile(
               title: const Text(
                 "Ikuti ketukan beat XML AM",
@@ -201,7 +238,6 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
               onChanged: (val) => setState(() => _syncBeatDuration = val),
             ),
 
-            // Sakelar 2: Ulangi Pola ke Semua Foto
             SwitchListTile(
               title: const Text(
                 "Suntik ke semua foto (Loop pola)",
@@ -218,11 +254,11 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
 
             const SizedBox(height: 16),
 
-            // Tombol 2: Suntik ke Proyek CapCut
+            // Tombol 3: Proses & Simpan ZIP
             ElevatedButton.icon(
-              onPressed: (_selectedXmlPath == null || _isProcessing) ? null : _injectToCapCutFolder,
+              onPressed: (!isReady || _isProcessing) ? null : _injectAndExportZip,
               icon: const Icon(Icons.bolt_rounded),
-              label: const Text('2. Suntik JJ ke Folder Proyek CapCut'),
+              label: const Text('3. Suntik JJ & Simpan ZIP ke Download'),
               style: ElevatedButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
                 backgroundColor: Colors.tealAccent.shade700,
