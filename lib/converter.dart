@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
+import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
 class AmLayerBeatData {
@@ -19,7 +21,7 @@ class AmLayerBeatData {
 }
 
 class SujTranslatorEngine {
-  /// Membaca seluruh layer XML AM (termasuk Null Object penggerak, timing beat, Bezier, & efek JJ)
+  /// 1. Parsing seluruh layer XML AM (Beat timing, multi-foto, Bezier JJ, & efek)
   static List<AmLayerBeatData> parseCompleteAmXml(String xmlContent) {
     final document = XmlDocument.parse(xmlContent);
     final scene = document.findAllElements('scene').firstOrNull;
@@ -32,12 +34,10 @@ class SujTranslatorEngine {
     final height = int.tryParse(scene.getAttribute('height') ?? '1920') ?? 1920;
     final sceneTotalMs = int.tryParse(scene.getAttribute('totalTime') ?? '5000') ?? 5000;
 
-    // Kumpulkan semua layer (<shape>, <media>, dan <null> yang sering jadi penggerak JJ)
     final allLayers = scene.children.whereType<XmlElement>().where(
           (el) => ['shape', 'media', 'null', 'group'].contains(el.name.local),
         ).toList();
 
-    // Urutkan layer berdasarkan waktu kemunculan (startTime) agar sesuai urutan beat lagu
     allLayers.sort((a, b) {
       final startA = int.tryParse(a.getAttribute('startTime') ?? '0') ?? 0;
       final startB = int.tryParse(b.getAttribute('startTime') ?? '0') ?? 0;
@@ -61,7 +61,6 @@ class SujTranslatorEngine {
         "KFTypeAlpha": [],
       };
 
-      // 1. Ekstrak seluruh keyframe transformasi & kurva Bezier
       final properties = layer.findAllElements('property');
       for (var prop in properties) {
         final name = prop.getAttribute('name');
@@ -113,7 +112,6 @@ class SujTranslatorEngine {
         }
       }
 
-      // 2. Terjemahkan Efek JJ AM (Shake, Oscillate, Swing, Exposure/Flash, Tiles) menjadi keyframe hentakan nyata
       List<String> detectedEffects = [];
       final effects = layer.findAllElements('effect');
       for (var eff in effects) {
@@ -128,8 +126,7 @@ class SujTranslatorEngine {
           _injectProceduralFlashKeyframes(groupedKeyframes, durationMs * 1000);
         }
         if (effId.contains('tile') || effId.contains('mirror')) {
-          detectedEffects.add('Ubin/Mirror (Zoom Compensate)');
-          // Sedikit perbesar skala dasar (1.08x) agar pinggiran tidak bocor hitam saat bergerak
+          detectedEffects.add('Ubin/Mirror (Zoom)');
           if (groupedKeyframes["KFTypeScaleX"]!.isEmpty) {
             groupedKeyframes["KFTypeScaleX"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
             groupedKeyframes["KFTypeScaleY"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
@@ -149,7 +146,6 @@ class SujTranslatorEngine {
         }
       });
 
-      // Abaikan layer kosong yang tidak punya keyframe maupun efek (kecuali jika semua layer kosong)
       if (commonKeyframes.isNotEmpty || detectedEffects.isNotEmpty) {
         parsedBeats.add(AmLayerBeatData(
           startTimeMs: startMs,
@@ -168,42 +164,91 @@ class SujTranslatorEngine {
     return parsedBeats;
   }
 
-  /// Menyuntikkan hentakan Shake/Oscillate ala AM ke dalam keyframe posisi & rotasi CapCut
-  static void _injectProceduralShakeKeyframes(
-      Map<String, List<Map<String, dynamic>>> grouped, int durationMicros) {
-    const int steps = 6;
-    final rng = Random(42);
-    for (int s = 0; s <= steps; s++) {
-      final t = ((s / steps) * durationMicros).round();
-      final decay = 1.0 - (s / steps); // Hentakan kuat di awal beat, mereda di akhir
-      final offsetX = (s == steps) ? 0.0 : ((s % 2 == 0 ? 1 : -1) * 0.035 * decay);
-      final offsetY = (s == steps) ? 0.0 : ((rng.nextBool() ? 1 : -1) * 0.025 * decay);
-      final rot = (s == steps) ? 0.0 : ((s % 2 == 0 ? -1 : 1) * 2.5 * decay);
-
-      grouped["KFTypePositionX"]!.add(_createKeyframePoint(t, offsetX, _defaultBezier()));
-      grouped["KFTypePositionY"]!.add(_createKeyframePoint(t, offsetY, _defaultBezier()));
-      grouped["KFTypeRotation"]!.add(_createKeyframePoint(t, rot, _defaultBezier()));
-    }
-  }
-
-  /// Menyuntikkan efek kedip/flash ala Exposure AM ke keyframe Alpha CapCut
-  static void _injectProceduralFlashKeyframes(
-      Map<String, List<Map<String, dynamic>>> grouped, int durationMicros) {
-    grouped["KFTypeAlpha"]!.addAll([
-      _createKeyframePoint(0, 0.35, _defaultBezier()),
-      _createKeyframePoint((durationMicros * 0.25).round(), 1.0, _defaultBezier()),
-    ]);
-  }
-
-  /// Menyuntikkan Beat Timing, Semua Foto, Gerakan Bezier, & Efek JJ ke proyek CapCut
-  static Map<String, dynamic> injectCompleteJjToCapCut({
-    required String existingDraftJson,
+  /// 2. Proses Bongkar ZIP Proyek CapCut -> Suntik Semua JSON & Timelines -> Bungkus Ulang ke ZIP Baru
+  static Map<String, dynamic> processCapCutZipBundle({
+    required Uint8List zipBytes,
     required String xmlContent,
     required bool syncBeatDuration,
     required bool loopPatternToAllPhotos,
   }) {
-    final Map<String, dynamic> draftData = jsonDecode(existingDraftJson);
     final beatLayers = parseCompleteAmXml(xmlContent);
+    final inputArchive = ZipDecoder().decodeBytes(zipBytes);
+    final outputArchive = Archive();
+
+    int updatedJsonFilesCount = 0;
+    int clipsInjected = 0;
+    int totalPhotos = 0;
+    bool hasAudio = false;
+    Set<String> allEffects = {};
+
+    for (final file in inputArchive) {
+      if (!file.isFile) {
+        outputArchive.addFile(ArchiveFile(file.name, 0, Uint8List(0)));
+        continue;
+      }
+
+      final fileNameLower = file.name.toLowerCase();
+
+      // Targetkan semua draft_content.json (termasuk di dalam subfolder Timelines/) dan template-2.tmp
+      final isTargetDraftJson = fileNameLower.endsWith('draft_content.json') ||
+          fileNameLower.endsWith('template-2.tmp');
+
+      if (isTargetDraftJson) {
+        try {
+          final rawString = utf8.decode(file.content as List<int>);
+          final jsonResult = _injectIntoSingleDraftString(
+            existingDraftJson: rawString,
+            beatLayers: beatLayers,
+            syncBeatDuration: syncBeatDuration,
+            loopPatternToAllPhotos: loopPatternToAllPhotos,
+          );
+
+          final encodedBytes = utf8.encode(jsonResult['updatedJson'] as String);
+          outputArchive.addFile(ArchiveFile(file.name, encodedBytes.length, encodedBytes));
+
+          updatedJsonFilesCount++;
+          clipsInjected = jsonResult['clipsInjected'] as int;
+          totalPhotos = jsonResult['totalPhotosInCapCut'] as int;
+          hasAudio = jsonResult['hasAudio'] as bool;
+          allEffects.addAll(jsonResult['effectsList'] as List<String>);
+          continue;
+        } catch (_) {
+          // Jika file .tmp bukan JSON valid, salin apa adanya tanpa merusak arsip
+        }
+      }
+
+      // Salin semua file lain (video/, Resources/, draft_meta_info.json, draft_settings, dll.) secara utuh
+      outputArchive.addFile(ArchiveFile(file.name, file.size, file.content));
+    }
+
+    if (updatedJsonFilesCount == 0) {
+      throw Exception("File draft_content.json tidak ditemukan di dalam ZIP ini! Pastikan Anda mengompres folder proyek CapCut (misalnya 1216-01).");
+    }
+
+    final outputZipBytes = ZipEncoder().encode(outputArchive);
+    if (outputZipBytes == null) {
+      throw Exception("Gagal mengemas ulang file ZIP.");
+    }
+
+    return {
+      "zipBytes": Uint8List.fromList(outputZipBytes),
+      "updatedFilesCount": updatedJsonFilesCount,
+      "clipsInjected": clipsInjected,
+      "totalPhotos": totalPhotos,
+      "xmlBeatsCount": beatLayers.length,
+      "effectsList": allEffects.toList(),
+      "hasAudio": hasAudio,
+    };
+  }
+
+  /// Suntik keyframe & beat ke satu string JSON draf CapCut
+  static Map<String, dynamic> _injectIntoSingleDraftString({
+    required String existingDraftJson,
+    required List<AmLayerBeatData> beatLayers,
+    required bool syncBeatDuration,
+    required bool loopPatternToAllPhotos,
+  }) {
+    final Map<String, dynamic> draftData = jsonDecode(existingDraftJson);
 
     if (draftData['tracks'] is! List || (draftData['tracks'] as List).isEmpty) {
       throw Exception("Timeline proyek CapCut tidak ditemukan.");
@@ -216,7 +261,7 @@ class SujTranslatorEngine {
     );
 
     if (videoTrack == null || videoTrack['segments'] is! List || (videoTrack['segments'] as List).isEmpty) {
-      throw Exception("Proyek CapCut masih kosong! Masukkan semua foto & audio terlebih dahulu di CapCut.");
+      throw Exception("Proyek CapCut kosong! Masukkan semua foto & lagu di CapCut dulu sebelum di-ZIP.");
     }
 
     final segments = videoTrack['segments'] as List;
@@ -230,7 +275,6 @@ class SujTranslatorEngine {
       final beatData = beatLayers[i % beatLayers.length];
       final seg = segments[i];
 
-      // Jika Sync Beat aktif, ubah durasi potongan foto CapCut agar persis mengikuti beat XML AM
       int finalSegDurationMicros;
       if (syncBeatDuration) {
         finalSegDurationMicros = beatData.durationMs * 1000;
@@ -246,13 +290,11 @@ class SujTranslatorEngine {
         finalSegDurationMicros = seg['target_timerange']?['duration'] ?? (beatData.durationMs * 1000);
       }
 
-      // Sesuaikan keyframe agar pas di dalam segmen foto ini
       seg['common_keyframes'] = _rescaleKeyframesToSegment(beatData.keyframes, finalSegDurationMicros);
       allEffects.addAll(beatData.detectedEffects);
       injectedCount++;
     }
 
-    // Perbarui total durasi proyek jika mode Sync Beat diaktifkan
     if (syncBeatDuration && currentTimelineStartMicros > 0) {
       draftData['duration'] = currentTimelineStartMicros;
     }
@@ -263,10 +305,34 @@ class SujTranslatorEngine {
       "updatedJson": jsonEncode(draftData),
       "clipsInjected": injectedCount,
       "totalPhotosInCapCut": segments.length,
-      "xmlBeatsCount": beatLayers.length,
       "effectsList": allEffects.toList(),
       "hasAudio": hasAudio,
     };
+  }
+
+  static void _injectProceduralShakeKeyframes(
+      Map<String, List<Map<String, dynamic>>> grouped, int durationMicros) {
+    const int steps = 6;
+    final rng = Random(42);
+    for (int s = 0; s <= steps; s++) {
+      final t = ((s / steps) * durationMicros).round();
+      final decay = 1.0 - (s / steps);
+      final offsetX = (s == steps) ? 0.0 : ((s % 2 == 0 ? 1 : -1) * 0.035 * decay);
+      final offsetY = (s == steps) ? 0.0 : ((rng.nextBool() ? 1 : -1) * 0.025 * decay);
+      final rot = (s == steps) ? 0.0 : ((s % 2 == 0 ? -1 : 1) * 2.5 * decay);
+
+      grouped["KFTypePositionX"]!.add(_createKeyframePoint(t, offsetX, _defaultBezier()));
+      grouped["KFTypePositionY"]!.add(_createKeyframePoint(t, offsetY, _defaultBezier()));
+      grouped["KFTypeRotation"]!.add(_createKeyframePoint(t, rot, _defaultBezier()));
+    }
+  }
+
+  static void _injectProceduralFlashKeyframes(
+      Map<String, List<Map<String, dynamic>>> grouped, int durationMicros) {
+    grouped["KFTypeAlpha"]!.addAll([
+      _createKeyframePoint(0, 0.35, _defaultBezier()),
+      _createKeyframePoint((durationMicros * 0.25).round(), 1.0, _defaultBezier()),
+    ]);
   }
 
   static List<Map<String, dynamic>> _rescaleKeyframesToSegment(
