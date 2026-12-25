@@ -1,7 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'converter.dart';
 
@@ -32,7 +31,7 @@ class TranslatorHomePage extends StatefulWidget {
 
 class _TranslatorHomePageState extends State<TranslatorHomePage> {
   final TextEditingController _projectNameController = TextEditingController();
-  String _status = "Pilih file XML AM, beri nama proyek, lalu tekan Simpan.";
+  String _status = "Pilih file XML AM, ketik nama proyek, lalu tekan Simpan.";
   String? _selectedXmlPath;
   String? _selectedXmlName;
   String? _reportText;
@@ -46,16 +45,13 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
 
   Future<void> _requestStoragePermissions() async {
     if (Platform.isAndroid) {
-      if (await Permission.manageExternalStorage.isDenied) {
-        await Permission.manageExternalStorage.request();
-      }
       if (await Permission.storage.isDenied) {
         await Permission.storage.request();
       }
     }
   }
 
-  /// Tombol 1: Pilih Preset XML Alight Motion
+  /// Langkah 1: Pilih Preset XML Alight Motion
   Future<void> _pickXmlFile() async {
     await _requestStoragePermissions();
     try {
@@ -82,8 +78,8 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
     }
   }
 
-  /// Tombol 2: Konversi XML AM menjadi Proyek CapCut Lengkap (.ZIP)
-  Future<void> _convertAndSaveProject() async {
+  /// Langkah 2: Konversi XML AM & Buka Dialog "Simpan Sebagai (Save As)" Bawaan Android
+  Future<void> _convertAndSaveWithDialog() async {
     if (_selectedXmlPath == null) return;
 
     final customName = _projectNameController.text.trim().isEmpty
@@ -92,56 +88,64 @@ class _TranslatorHomePageState extends State<TranslatorHomePage> {
 
     setState(() {
       _isProcessing = true;
-      _status = "Membangun proyek CapCut '$customName' dari XML AM...";
+      _status = "Menyiapkan proyek CapCut '$customName'...";
     });
 
     try {
-      await _requestStoragePermissions();
       final xmlContent = await File(_selectedXmlPath!).readAsString();
 
+      // Bangun seluruh struktur proyek CapCut (.zip) di memori
       final result = SujTranslatorEngine.generateStandaloneCapCutZip(
         xmlContent: xmlContent,
         customProjectName: customName,
       );
 
-      // Simpan otomatis ke folder Download/SUJ-TRANSLATOR (tanpa pop-up pilih folder)
-      Directory saveDir;
-      if (Platform.isAndroid) {
-        saveDir = Directory('/storage/emulated/0/Download/SUJ-TRANSLATOR');
-        if (!await saveDir.exists()) {
-          await saveDir.create(recursive: true);
-        }
-      } else {
-        saveDir = await getApplicationDocumentsDirectory();
+      final folderName = result['folderName'] as String;
+      final defaultZipName = "$folderName.zip";
+
+      // Munculkan jendela "Simpan / Save As" sistem Android (bisa simpan ke Documents, Download, dll.)
+      String? outputFilePath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Simpan File Proyek CapCut (.zip)',
+        fileName: defaultZipName,
+        type: FileType.custom,
+        allowedExtensions: ['zip'],
+        bytes: result['zipBytes'],
+      );
+
+      if (outputFilePath == null) {
+        setState(() {
+          _status = "Penyimpanan dibatalkan.";
+          _isProcessing = false;
+        });
+        return;
       }
 
-      final folderName = result['folderName'] as String;
-      final zipFileName = "$folderName.zip";
-      final outFile = File('${saveDir.path}/$zipFileName');
-      await outFile.writeAsBytes(result['zipBytes']);
+      // Pada beberapa versi Android, saveFile hanya mengembalikan path tanpa menulis bytes otomatis
+      final savedFile = File(outputFilePath);
+      if (!await savedFile.exists() || await savedFile.length() == 0) {
+        await savedFile.writeAsBytes(result['zipBytes']);
+      }
 
       final effects = (result['effectsList'] as List<String>);
       final effectStr = effects.isEmpty ? "Keyframe Bezier Murni" : effects.join(", ");
 
       setState(() {
-        _status = "BERHASIL! Proyek CapCut Siap Ekstrak.";
+        _status = "BERHASIL DISIMPAN!";
         _reportText = """
 • Nama Proyek di CapCut: ${result['projectName']}
-• File ZIP Tersimpan di:
-  Download/SUJ-TRANSLATOR/$zipFileName
+• File ZIP Disimpan: $defaultZipName
 • Jumlah Klip / Beat JJ: ${result['clipsCount']} klip (${result['durationSec']} detik)
 • Efek JJ Diterjemahkan: $effectStr
 
-Cara Pakai di ZArchiver:
-1. Buka Download/SUJ-TRANSLATOR/$zipFileName
-2. Ekstrak folder '$folderName' ke:
+Langkah Selanjutnya di ZArchiver:
+1. Buka lokasi tempat Anda menyimpan $defaultZipName (misal folder Documents).
+2. Ekstrak folder '$folderName' lalu pindahkan ke:
    Android/data/com.lemon.lvoverseas/files/new_drafts/
-3. Buka CapCut, klik tiap klip lalu pilih 'Ganti (Replace)' dengan foto Anda & masukkan audio JJ.
 """;
       });
     } catch (e) {
       setState(() {
-        _status = "Gagal Konversi:\n$e";
+        _status = "Gagal Menyimpan:\n$e";
         _reportText = null;
       });
     } finally {
@@ -198,7 +202,7 @@ Cara Pakai di ZArchiver:
               controller: _projectNameController,
               decoration: InputDecoration(
                 labelText: '2. Nama Proyek CapCut Anda',
-                hintText: 'Contoh: JJ Viral Jedag Jedug',
+                hintText: 'Contoh: JJ Jedag Jedug',
                 prefixIcon: const Icon(Icons.edit_rounded, color: Colors.cyanAccent),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
@@ -210,11 +214,11 @@ Cara Pakai di ZArchiver:
 
             const SizedBox(height: 20),
 
-            // Langkah 3: Tombol Simpan Hasil Proyek
+            // Langkah 3: Tombol Simpan (Memunculkan Dialog Save As Bawaan Android)
             ElevatedButton.icon(
-              onPressed: (_selectedXmlPath == null || _isProcessing) ? null : _convertAndSaveProject,
-              icon: const Icon(Icons.save_alt_rounded),
-              label: const Text('3. Simpan Proyek CapCut (.ZIP)'),
+              onPressed: (_selectedXmlPath == null || _isProcessing) ? null : _convertAndSaveWithDialog,
+              icon: const Icon(Icons.save_rounded),
+              label: const Text('3. Simpan Proyek (.ZIP)'),
               style: ElevatedButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
                 backgroundColor: Colors.tealAccent.shade700,
