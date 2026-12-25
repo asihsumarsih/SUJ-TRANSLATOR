@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
@@ -8,7 +9,6 @@ class AmLayerBeatData {
   final int startTimeMs;
   final int endTimeMs;
   final int durationMs;
-  final String layerName;
   final List<Map<String, dynamic>> keyframes;
   final List<String> detectedEffects;
 
@@ -16,14 +16,12 @@ class AmLayerBeatData {
     required this.startTimeMs,
     required this.endTimeMs,
     required this.durationMs,
-    required this.layerName,
     required this.keyframes,
     required this.detectedEffects,
   });
 }
 
 class SujTranslatorEngine {
-  /// Generate UUID standar format CapCut (8-4-4-4-12 huruf kapital)
   static String _generateCapCutUuid([int seedOffset = 0]) {
     final rng = Random(DateTime.now().microsecondsSinceEpoch + seedOffset);
     const chars = 'ABCDEF0123456789';
@@ -32,7 +30,7 @@ class SujTranslatorEngine {
     return '${part(8)}-${part(4)}-${part(4)}-${part(4)}-${part(12)}';
   }
 
-  /// Parsing lengkap XML AM (resolusi, total durasi, beat tiap foto, keyframe Bezier, & efek JJ)
+  /// 1. Membaca seluruh Beat, Keyframe Bezier, & Efek JJ dari XML Alight Motion
   static Map<String, dynamic> parseXmlScene(String xmlContent) {
     final document = XmlDocument.parse(xmlContent);
     final scene = document.findAllElements('scene').firstOrNull;
@@ -62,7 +60,6 @@ class SujTranslatorEngine {
       final startMs = int.tryParse(layer.getAttribute('startTime') ?? '0') ?? 0;
       final endMs = int.tryParse(layer.getAttribute('endTime') ?? '$sceneTotalMs') ?? sceneTotalMs;
       final durationMs = (endMs - startMs) > 50 ? (endMs - startMs) : 500;
-      final layerLabel = layer.getAttribute('label') ?? 'Clip_${idx + 1}';
 
       Map<String, List<Map<String, dynamic>>> groupedKeyframes = {
         "KFTypeScaleX": [],
@@ -130,15 +127,15 @@ class SujTranslatorEngine {
         final effId = (eff.getAttribute('id') ?? '').toLowerCase();
 
         if (effId.contains('oscillate') || effId.contains('shake') || effId.contains('swing')) {
-          detectedEffects.add('Shake/Ayun JJ');
+          detectedEffects.add('Shake');
           _injectProceduralShakeKeyframes(groupedKeyframes, durationMs * 1000);
         }
         if (effId.contains('exposure') || effId.contains('brightness') || effId.contains('gamma')) {
-          detectedEffects.add('Kedip/Flash JJ');
+          detectedEffects.add('Flash');
           _injectProceduralFlashKeyframes(groupedKeyframes, durationMs * 1000);
         }
         if (effId.contains('tile') || effId.contains('mirror')) {
-          detectedEffects.add('Ubin/Mirror (Zoom)');
+          detectedEffects.add('Mirror');
           if (groupedKeyframes["KFTypeScaleX"]!.isEmpty) {
             groupedKeyframes["KFTypeScaleX"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
             groupedKeyframes["KFTypeScaleY"]!.add(_createKeyframePoint(0, 1.08, _defaultBezier()));
@@ -163,7 +160,6 @@ class SujTranslatorEngine {
           startTimeMs: startMs,
           endTimeMs: endMs,
           durationMs: durationMs,
-          layerName: layerLabel,
           keyframes: commonKeyframes,
           detectedEffects: detectedEffects.toSet().toList(),
         ));
@@ -171,7 +167,7 @@ class SujTranslatorEngine {
     }
 
     if (layersData.isEmpty) {
-      throw Exception("Tidak ada layer atau keyframe JJ yang ditemukan di dalam XML.");
+      throw Exception("Tidak ditemukan layer beat atau keyframe JJ di dalam XML ini.");
     }
 
     return {
@@ -182,48 +178,83 @@ class SujTranslatorEngine {
     };
   }
 
-  /// Membangun ZIP Proyek CapCut Lengkap Secara Mandiri dari XML AM + Nama Proyek Custom
-  static Map<String, dynamic> generateStandaloneCapCutZip({
+  /// 2. Membangun Proyek CapCut Lengkap + Membungkus Foto & Audio Asli ke Dalam ZIP
+  static Future<Map<String, dynamic>> buildFullCapCutProjectZip({
     required String xmlContent,
     required String customProjectName,
-  }) {
+    required List<String> photoPaths,
+    String? audioPath,
+  }) async {
+    if (photoPaths.isEmpty) {
+      throw Exception("Pilih minimal 1 foto dari galeri HP Anda terlebih dahulu!");
+    }
+
     final parsed = parseXmlScene(xmlContent);
     final int width = parsed['width'];
     final int height = parsed['height'];
-    final List<AmLayerBeatData> layers = parsed['layers'];
+    final List<AmLayerBeatData> xmlBeats = parsed['layers'];
 
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final nowMicros = DateTime.now().millisecondsSinceEpoch * 1000;
     final projectUuid = _generateCapCutUuid(1);
     final timelineUuid = _generateCapCutUuid(2);
-    final trackUuid = _generateCapCutUuid(3);
+    final videoTrackUuid = _generateCapCutUuid(3);
+    final effectTrackUuid = _generateCapCutUuid(4);
+    final audioTrackUuid = _generateCapCutUuid(5);
 
-    // Nama folder proyek aman untuk sistem file Android
     final folderName = customProjectName
         .trim()
         .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     final safeFolderName = folderName.isEmpty ? "SUJ_JJ_$nowSec" : folderName;
 
+    final archive = Archive();
+    void addTextFile(String relativePath, String content) {
+      final bytes = utf8.encode(content);
+      archive.addFile(ArchiveFile('$safeFolderName/$relativePath', bytes.length, bytes));
+    }
+
+    // 1. Masukkan file fisik Foto ke dalam folder video/ di dalam ZIP
+    List<Map<String, dynamic>> registeredPhotos = [];
+    for (int p = 0; p < photoPaths.length; p++) {
+      final file = File(photoPaths[p]);
+      final bytes = await file.readAsBytes();
+      final ext = file.path.split('.').last.toLowerCase();
+      final photoUuid = _generateCapCutUuid(200 + p);
+      final internalRelPath = "video/$photoUuid.$ext";
+      final capcutFullPath = "/storage/emulated/0/Android/data/com.lemon.lvoverseas/files/new_drafts/$safeFolderName/$internalRelPath";
+
+      archive.addFile(ArchiveFile('$safeFolderName/$internalRelPath', bytes.length, bytes));
+
+      registeredPhotos.add({
+        "matId": photoUuid,
+        "name": file.uri.pathSegments.last,
+        "fullPath": capcutFullPath,
+      });
+    }
+
+    // 2. Susun Beat Timeline, Keyframe JJ, & Efek CapCut untuk setiap potongan beat XML
     List<Map<String, dynamic>> videoMaterials = [];
     List<Map<String, dynamic>> metaMaterialsValue = [];
-    List<Map<String, dynamic>> segments = [];
-    Set<String> allEffects = {};
+    List<Map<String, dynamic>> videoSegments = [];
+    List<Map<String, dynamic>> effectMaterials = [];
+    List<Map<String, dynamic>> effectSegments = [];
+    Set<String> appliedEffectsSummary = {};
 
     int currentStartMicros = 0;
 
-    for (int i = 0; i < layers.length; i++) {
-      final layer = layers[i];
-      final durationMicros = layer.durationMs * 1000;
-      final matId = _generateCapCutUuid(100 + i);
-      final segId = _generateCapCutUuid(500 + i);
-      final placeholderName = "Foto_JJ_${i + 1}.png";
+    for (int i = 0; i < xmlBeats.length; i++) {
+      final beat = xmlBeats[i];
+      final durationMicros = beat.durationMs * 1000;
+      // Putar foto yang dipilih secara bergantian di setiap ketukan beat XML
+      final photoInfo = registeredPhotos[i % registeredPhotos.length];
+      final matId = photoInfo['matId'] as String;
+      final segId = _generateCapCutUuid(600 + i);
 
-      // Daftarkan slot foto placeholder agar siap diganti (Replace) di CapCut
       videoMaterials.add({
         "id": matId,
         "local_material_id": matId,
-        "material_name": placeholderName,
-        "path": "/storage/emulated/0/Pictures/$placeholderName",
+        "material_name": photoInfo['name'],
+        "path": photoInfo['fullPath'],
         "type": "photo",
         "width": width,
         "height": height,
@@ -233,8 +264,8 @@ class SujTranslatorEngine {
       metaMaterialsValue.add({
         "create_time": nowSec,
         "duration": durationMicros,
-        "extra_info": placeholderName,
-        "file_Path": "/storage/emulated/0/Pictures/$placeholderName",
+        "extra_info": photoInfo['name'],
+        "file_Path": photoInfo['fullPath'],
         "height": height,
         "id": matId,
         "import_time": nowSec,
@@ -247,24 +278,135 @@ class SujTranslatorEngine {
         "width": width,
       });
 
-      segments.add({
+      videoSegments.add({
         "id": segId,
         "material_id": matId,
         "source_timerange": {"duration": durationMicros, "start": 0},
         "target_timerange": {"duration": durationMicros, "start": currentStartMicros},
-        "common_keyframes": layer.keyframes,
+        "common_keyframes": beat.keyframes,
         "volume": 1.0,
         "speed": 1.0,
         "visible": true,
       });
 
-      allEffects.addAll(layer.detectedEffects);
+      // Tambahkan Efek CapCut jika terdeteksi di beat XML ini
+      for (final effName in beat.detectedEffects) {
+        final effMatId = _generateCapCutUuid(900 + i + effName.hashCode);
+        final effSegId = _generateCapCutUuid(1200 + i + effName.hashCode);
+
+        String capcutEffectId = "7013426508340071685"; // Default: Shake / Guncangan
+        String capcutEffectTitle = "Shake";
+
+        if (effName == 'Mirror') {
+          capcutEffectId = "6852398120987412485";
+          capcutEffectTitle = "Mirror";
+        } else if (effName == 'Flash') {
+          capcutEffectId = "6981234098127341234";
+          capcutEffectTitle = "White Flash";
+        }
+
+        effectMaterials.add({
+          "id": effMatId,
+          "effect_id": capcutEffectId,
+          "name": capcutEffectTitle,
+          "type": "video_effect",
+          "value": 1.0,
+        });
+
+        effectSegments.add({
+          "id": effSegId,
+          "material_id": effMatId,
+          "target_timerange": {"duration": durationMicros, "start": currentStartMicros},
+          "visible": true,
+        });
+
+        appliedEffectsSummary.add(capcutEffectTitle);
+      }
+
       currentStartMicros += durationMicros;
     }
 
     final totalDurationMicros = currentStartMicros > 0 ? currentStartMicros : 5000000;
 
-    // 1. draft_content.json utama
+    // 3. Masukkan File Audio/Lagu JJ jika dipilih pengguna
+    List<Map<String, dynamic>> audioMaterials = [];
+    List<Map<String, dynamic>> audioSegments = [];
+    bool hasAudioIncluded = false;
+
+    if (audioPath != null && audioPath.isNotEmpty) {
+      final audioFile = File(audioPath);
+      if (await audioFile.exists()) {
+        final audioBytes = await audioFile.readAsBytes();
+        final ext = audioFile.path.split('.').last.toLowerCase();
+        final audioUuid = _generateCapCutUuid(400);
+        final audioSegId = _generateCapCutUuid(401);
+        final internalAudioRelPath = "audio/$audioUuid.$ext";
+        final capcutAudioFullPath =
+            "/storage/emulated/0/Android/data/com.lemon.lvoverseas/files/new_drafts/$safeFolderName/$internalAudioRelPath";
+
+        archive.addFile(ArchiveFile('$safeFolderName/$internalAudioRelPath', audioBytes.length, audioBytes));
+
+        audioMaterials.add({
+          "id": audioUuid,
+          "local_material_id": audioUuid,
+          "name": audioFile.uri.pathSegments.last,
+          "path": capcutAudioFullPath,
+          "type": "extract_music",
+          "duration": totalDurationMicros,
+        });
+
+        audioSegments.add({
+          "id": audioSegId,
+          "material_id": audioUuid,
+          "source_timerange": {"duration": totalDurationMicros, "start": 0},
+          "target_timerange": {"duration": totalDurationMicros, "start": 0},
+          "volume": 1.0,
+          "speed": 1.0,
+          "visible": true,
+        });
+
+        hasAudioIncluded = true;
+      }
+    }
+
+    // 4. Susun Tracks Lengkap (Video + Effect + Audio)
+    List<Map<String, dynamic>> tracks = [
+      {
+        "attribute": 0,
+        "flag": 0,
+        "id": videoTrackUuid,
+        "is_default_name": true,
+        "name": "",
+        "segments": videoSegments,
+        "type": "video",
+      }
+    ];
+
+    if (effectSegments.isNotEmpty) {
+      tracks.add({
+        "attribute": 0,
+        "flag": 0,
+        "id": effectTrackUuid,
+        "is_default_name": true,
+        "name": "",
+        "segments": effectSegments,
+        "type": "effect",
+      });
+    }
+
+    if (audioSegments.isNotEmpty) {
+      tracks.add({
+        "attribute": 0,
+        "flag": 0,
+        "id": audioTrackUuid,
+        "is_default_name": true,
+        "name": "",
+        "segments": audioSegments,
+        "type": "audio",
+      });
+    }
+
+    // 5. Bangun draft_content.json Utama
     final Map<String, dynamic> draftContent = {
       "canvas_config": {"width": width, "height": height, "ratio": "original"},
       "color_space": 0,
@@ -292,8 +434,8 @@ class SujTranslatorEngine {
       "id": projectUuid,
       "materials": {
         "videos": videoMaterials,
-        "audios": [],
-        "effects": [],
+        "audios": audioMaterials,
+        "effects": effectMaterials,
         "canvases": [],
         "speeds": [],
         "stickers": [],
@@ -308,24 +450,14 @@ class SujTranslatorEngine {
         "app_version": "12.8.0",
         "os": "android"
       },
-      "tracks": [
-        {
-          "attribute": 0,
-          "flag": 0,
-          "id": trackUuid,
-          "is_default_name": true,
-          "name": "",
-          "segments": segments,
-          "type": "video"
-        }
-      ],
+      "tracks": tracks,
       "update_time": nowSec,
       "version": 360000,
     };
 
     final draftContentString = jsonEncode(draftContent);
 
-    // 2. draft_meta_info.json
+    // 6. Bangun draft_meta_info.json
     final Map<String, dynamic> draftMetaInfo = {
       "draft_cloud_capcut_purchase_info": "",
       "draft_cloud_last_action_download": false,
@@ -334,7 +466,7 @@ class SujTranslatorEngine {
       "draft_cloud_template_id": "",
       "draft_cloud_tutorial_info": "",
       "draft_cloud_videocut_purchase_info": "",
-      "draft_cover": "",
+      "draft_cover": registeredPhotos.first['fullPath'],
       "draft_deeplink_url": "",
       "draft_enterprise_info": {
         "draft_enterprise_extra": "",
@@ -370,7 +502,6 @@ class SujTranslatorEngine {
       "tm_duration": totalDurationMicros,
     };
 
-    // 3. draft_settings & file konfigurasi pendukung CapCut terbaru
     final draftSettings = """[General]
 cloud_last_modify_platform=android
 draft_create_time=$nowSec
@@ -396,15 +527,7 @@ real_edit_wf_seconds=1
       "version": 1
     });
 
-    // 4. Kemas seluruh struktur folder proyek CapCut ke dalam Archive ZIP
-    final archive = Archive();
-
-    void addTextFile(String relativePath, String content) {
-      final bytes = utf8.encode(content);
-      archive.addFile(ArchiveFile('$safeFolderName/$relativePath', bytes.length, bytes));
-    }
-
-    // File utama di root folder proyek
+    // 7. Tulis seluruh struktur folder proyek CapCut ke dalam ZIP
     addTextFile('draft_content.json', draftContentString);
     addTextFile('draft_content.json.bak', draftContentString);
     addTextFile('template-2.tmp', draftContentString);
@@ -419,7 +542,6 @@ real_edit_wf_seconds=1
     addTextFile('attachment_editing.json', '{"editing":{}}');
     addTextFile('attachment_pc_common.json', '{}');
 
-    // Struktur folder Timelines (sesuai struktur CapCut versi terbaru)
     addTextFile('Timelines/project.json', timelinesProjectJson);
     addTextFile('Timelines/project.json.bak', timelinesProjectJson);
     addTextFile('Timelines/$timelineUuid/draft_content.json', draftContentString);
@@ -436,9 +558,11 @@ real_edit_wf_seconds=1
       "zipBytes": Uint8List.fromList(zipBytes),
       "folderName": safeFolderName,
       "projectName": customProjectName.trim(),
-      "clipsCount": layers.length,
+      "beatsCount": xmlBeats.length,
+      "photosCount": photoPaths.length,
+      "hasAudio": hasAudioIncluded,
       "durationSec": (totalDurationMicros / 1000000).toStringAsFixed(2),
-      "effectsList": allEffects.toList(),
+      "effectsList": appliedEffectsSummary.toList(),
     };
   }
 
