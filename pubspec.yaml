@@ -1,7 +1,7 @@
 name: suj_translator
-description: SUJ-TRANSLATOR - Konverter Preset XML Alight Motion ke Draf CapCut.
+description: SUJ-TRANSLATOR - Suntik JJ XML AM ke ZIP Proyek CapCut Lengkap.
 publish_to: 'none'
-version: 1.2.0+3
+version: 4.0.0+5
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -13,6 +13,7 @@ dependencies:
   file_picker: ^8.1.2
   path_provider: ^2.1.4
   permission_handler: ^11.3.1
+  archive: ^3.6.1
 
 dev_dependencies:
   flutter_test:
